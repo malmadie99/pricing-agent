@@ -16,7 +16,8 @@ def tmp_state(tmp_path, monkeypatch):
     monkeypatch.setattr(agent, "RETRY_WAIT", 0)
     monkeypatch.setattr(agent, "CHANNELS", [])  # الاختبارات ما تتصل بتيليجرام
     monkeypatch.setattr(agent, "SESSION_IDLE", timedelta(0))  # الاختبارات ما تنتظر جلسة
-    monkeypatch.setattr(agent, "OPEN_ACCESS", False)  # الاختبارات القديمة تفترض الموافقة اليدوية
+    monkeypatch.setattr(agent, "OPEN_ACCESS", False)
+    agent._OFFERS_CACHE.clear()  # الاختبارات القديمة تفترض الموافقة اليدوية
 
 
 class FakeTG:
@@ -859,3 +860,58 @@ def test_code_updated_compares_loaded_file_hash(monkeypatch):
     def boom(cmd, **k): raise OSError("x")
     monkeypatch.setattr(subprocess, "run", boom)
     assert agent.code_updated() is False
+
+
+OFFER_SEARCH = lambda q, d=None: [
+    {"title": "كود خصم أمازون", "url": "https://coupons.example/amazon",
+     "content": "استخدم الكود SAVE15 للحصول على خصم 15% على أمازون السعودية. وعرض خاص لبطاقات مدى خصم 10% حتى 2099-12-31"},
+]
+
+
+def test_validate_offers_rejects_fabricated_codes_cards_and_expired():
+    texts = {"أمازون": {"text": "الكود SAVE15 خصم 15%. عرض بطاقات مدى خصم 10%", "urls": {"https://c/x"}}}
+    raw = [
+        {"platform": "أمازون", "code": "SAVE15", "discount": "خصم 15%", "source": "https://c/x"},
+        {"platform": "أمازون", "code": "FAKE99", "discount": "خصم 50%"},                       # كود مو بالنص
+        {"platform": "أمازون", "code": "", "card": "مدى", "discount": "خصم 10%", "expires": "2099-12-31"},
+        {"platform": "أمازون", "code": "", "card": "فيزا", "discount": "خصم 20%"},               # فيزا مو بالنص
+        {"platform": "أمازون", "code": "SAVE15", "expires": "2020-01-01"},                        # منتهي
+        {"platform": "نون", "code": "SAVE15"},                                                    # منصة غير مطلوبة
+        {"platform": "أمازون", "code": "bad code!", "discount": "x"},                              # شكل كود غلط
+    ]
+    out = agent.validate_offers(raw, texts, "2026-12-01")["أمازون"]
+    assert [(o["code"], o["card"]) for o in out] == [("SAVE15", ""), ("", "مدى")]
+    assert out[0]["source"] == "https://c/x" and out[1]["source"] == ""
+
+
+def test_find_offers_caches_and_fails_open():
+    calls = {"search": 0, "llm": 0}
+    def search(q, d=None):
+        calls["search"] += 1
+        return OFFER_SEARCH(q, d)
+    def llm(p, s=""):
+        calls["llm"] += 1
+        return json.dumps({"offers": [
+            {"platform": "أمازون", "code": "SAVE15", "discount": "خصم 15%", "source": "https://coupons.example/amazon"},
+            {"platform": "أمازون", "code": "", "card": "مدى", "discount": "خصم 10%", "expires": "2099-12-31"}]}, ensure_ascii=False)
+    r = agent.find_offers(["أمازون", "حراج", "أمازون"], llm=llm, search=search, today="2026-12-01")
+    assert list(r) == ["أمازون"] and len(r["أمازون"]) == 2 and calls == {"search": 1, "llm": 1}
+    agent.find_offers(["أمازون"], llm=llm, search=search, today="2026-12-01")
+    assert calls == {"search": 1, "llm": 1}  # من التخزين
+    agent._OFFERS_CACHE.clear()
+    def bad(p, s=""):
+        raise RuntimeError("x")
+    assert agent.find_offers(["أمازون"], llm=bad, search=search) == {}
+    assert "أمازون" not in agent._OFFERS_CACHE  # الفشل ما يتخزن
+
+
+def test_report_shows_offers_only_for_shown_platforms():
+    o = {"name": "A", "price_sar": 100, "platform": "أمازون", "url": "https://amazon.sa/a"}
+    offers = {"أمازون": [{"code": "SAVE15", "card": "", "discount": "خصم 15%", "conditions": "حد أدنى 200 ريال", "expires": "2099-12-31", "source": ""},
+                         {"code": "", "card": "مدى", "discount": "خصم 10%", "conditions": "", "expires": "", "source": ""}],
+              "نون": [{"code": "NOON1", "card": "", "discount": "", "conditions": "", "expires": "", "source": ""}]}
+    rep = agent.format_report("فلتر", {"options": [o], "offers": offers})
+    assert "🎟 أكواد الخصم وعروض البطاقات" in rep and "الكود: SAVE15 - خصم 15%" in rep
+    assert "💳 مدى - خصم 10%" in rep and "ينتهي 2099-12-31" in rep and "تاريخ الانتهاء غير معروف" in rep
+    assert "NOON1" not in rep and "تأكد من الكود" in rep
+    assert "أكواد الخصم" not in agent.format_report("فلتر", {"options": [o]})

@@ -626,6 +626,135 @@ def channel_candidates(channel: str, terms: dict, get=None) -> list:
     return out
 
 
+# ---------------------------------------------------------------- أكواد الخصم وعروض البطاقات
+
+# المنصات اللي نبحث لها عن أكواد وعروض بطاقات (الاسم في البوت ← الاسم اللاتيني للبحث)
+OFFER_PLATFORMS = {
+    "أمازون": "Amazon.sa", "ترينديول": "Trendyol", "علي إكسبريس": "AliExpress", "نون": "Noon",
+    "جرير": "Jarir", "إكسترا": "eXtra", "إيباي": "eBay", "علي بابا": "Alibaba", "نمشي": "Namshi",
+    "النهدي": "Nahdi", "آيكيا": "IKEA", "لولو": "Lulu", "كارفور": "Carrefour", "6thStreet": "6thStreet",
+    "مامز ورلد": "Mumzworld", "هوم سنتر": "Home Centre",
+}
+MAX_OFFER_PLATFORMS = int(os.environ.get("MAX_OFFER_PLATFORMS", "4"))
+OFFERS_TTL = 12 * 3600  # نخزّن نتيجة كل منصة 12 ساعة عشان ما نصرف رصيد بحث على نفس المنصة كل مرة
+_OFFERS_CACHE = {}
+CODE_RE = re.compile(r"^[A-Za-z0-9_-]{3,24}$")
+CARD_WORDS = {
+    "فيزا": ("visa", "فيزا"), "مدى": ("mada", "مدى"), "ماستركارد": ("mastercard", "ماستركارد", "ماستر كارد"),
+    "أمريكان إكسبريس": ("amex", "american express"), "أبل باي": ("apple pay", "ابل باي", "آبل باي"),
+    "STC Pay": ("stc pay",),
+}
+
+OFFERS_PROMPT = """تاريخ اليوم: {today}
+
+من نتائج البحث التالية لكل منصة، استخرج أكواد الخصم الحالية وعروض الخصم الخاصة ببطاقات الدفع (فيزا، مدى، ماستركارد، أبل باي، بطاقة بنك معين...) للمتسوق في السعودية.
+قواعد صارمة:
+- استخدم النص المرفق فقط. ممنوع تختلق كود أو نسبة أو بنك أو تاريخ. إذا ما لقيت شي، رجّع قائمة فاضية.
+- الكود لازم يكون مكتوب حرفياً في النص. عرض البطاقة لازم النص يذكر البطاقة أو البنك صراحة.
+- تجاهل أي عرض انتهى قبل تاريخ اليوم، وأي كود شكله قديم أو للمستخدمين الجدد بس إلا إذا ذُكر ذلك (اكتبه في conditions).
+- لكل عنصر: platform (نفس اسم المنصة المكتوب بالضبط)، code (فاضي إذا عرض بطاقة بدون كود)، discount (مثل: خصم 10%)، card (نوع البطاقة أو البنك، فاضي إذا الكود لأي بطاقة)، conditions (حد أدنى أو شروط، قصير)، expires (YYYY-MM-DD أو فاضي)، source (رابط من النتائج).
+رجّع JSON فقط: {{"offers": [{{"platform": "", "code": "", "discount": "", "card": "", "conditions": "", "expires": "", "source": ""}}]}}
+
+النتائج:
+{blocks}"""
+
+
+def _cards_in(text: str) -> set:
+    low = text.lower()
+    return {name for name, words in CARD_WORDS.items() if any(w in low for w in words)}
+
+
+def validate_offers(raw_offers, texts: dict, today: str) -> dict:
+    """يقبل بس العروض اللي تثبت من النص نفسه (الكود مكتوب حرفياً، والبطاقة مذكورة، والرابط من النتائج، وما انتهت)."""
+    out = {}
+    for o in raw_offers if isinstance(raw_offers, list) else []:
+        if not isinstance(o, dict):
+            continue
+        plat = o.get("platform")
+        if plat not in texts:
+            continue
+        text, urls = texts[plat]["text"], texts[plat]["urls"]
+        code = (o.get("code") or "").strip()
+        card = (o.get("card") or "").strip()[:40]
+        if code and not (CODE_RE.match(code) and code.lower() in text.lower()):
+            continue  # كود مو مكتوب في المصدر = غالباً من تأليف النموذج
+        if card:
+            known = _cards_in(card)
+            if known:
+                if not known <= _cards_in(text):
+                    continue
+            else:
+                core = re.sub(r"(?:بطاقة|بطاقات|card|cards|بنك)", "", card, flags=re.I).strip()
+                if len(core) < 3 or core.lower() not in text.lower():
+                    continue
+        if not code and not card:
+            continue
+        exp = (o.get("expires") or "").strip()
+        if exp:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", exp) or exp < today:
+                continue  # تاريخ غير مفهوم أو منتهي
+        src = o.get("source") if o.get("source") in urls else ""
+        out.setdefault(plat, []).append({
+            "code": code, "card": card, "discount": (o.get("discount") or "").strip()[:80],
+            "conditions": (o.get("conditions") or "").strip()[:100], "expires": exp, "source": src,
+        })
+    for plat in out:  # الأكواد أول، وبحد أقصى 3 لكل منصة
+        out[plat] = sorted(out[plat], key=lambda x: 0 if x["code"] else 1)[:3]
+    return out
+
+
+def find_offers(platforms, llm=gemini, search=tavily, today=None, now=None) -> dict:
+    """يبحث عن أكواد خصم وعروض بطاقات لكل منصة (بحث واحد للمنصة، وتخزين 12 ساعة). يرجّع {المنصة: [عروض]}."""
+    today = today or datetime.now(KSA).strftime("%Y-%m-%d")
+    now = now or time.time()
+    plats = [p for p in dict.fromkeys(platforms) if p in OFFER_PLATFORMS][:MAX_OFFER_PLATFORMS]
+    result, todo = {}, []
+    for p in plats:
+        hit = _OFFERS_CACHE.get(p)
+        if hit and now - hit[0] < OFFERS_TTL:
+            if hit[1]:
+                result[p] = hit[1]
+        else:
+            todo.append(p)
+    if not todo:
+        return result
+
+    def _search(p):
+        q = f"{OFFER_PLATFORMS[p]} كود خصم coupon code عرض بطاقة مدى فيزا خصم السعودية"
+        try:
+            return p, search(q, None)
+        except Exception as exc:
+            print(f"offers search failed ({p}): {type(exc).__name__}", file=sys.stderr)
+            return p, []
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        found = list(pool.map(_search, todo))
+    texts, blocks = {}, []
+    for p, hits in found:
+        hits = [h for h in hits if h.get("url")][:6]
+        if not hits:
+            _OFFERS_CACHE[p] = (now, [])
+            continue
+        body = "\n".join(f"- {h.get('title', '')} | {(h.get('content') or '')[:600]} | {h['url']}" for h in hits)
+        texts[p] = {"text": body, "urls": {h["url"] for h in hits}}
+        blocks.append(f"### {p}\n{body}")
+    if blocks:
+        try:
+            raw = llm(OFFERS_PROMPT.format(today=today, blocks="\n\n".join(blocks)))
+            data = json.loads(raw) if raw.strip().startswith("{") else parse_result("<json>" + raw + "</json>")
+            valid = validate_offers(data.get("offers", []), texts, today)
+        except Exception as exc:
+            print(f"offers extract failed: {type(exc).__name__}", file=sys.stderr)
+            return result  # ما نخزّن الفشل، نجرب مرة ثانية بالبحث الجاي
+        for p in texts:
+            _OFFERS_CACHE[p] = (now, valid.get(p, []))
+            if valid.get(p):
+                result[p] = valid[p]
+    print(f"offers platforms={len(plats)} with_offers={len(result)}", flush=True)
+    return result
+
+
 def research(request_text: str, sources=None, llm=gemini, search=tavily, extract=tavily_extract,
              fetch=None) -> dict:
     t0 = time.time()
@@ -790,6 +919,10 @@ def research(request_text: str, sources=None, llm=gemini, search=tavily, extract
 
     verified = final_review(request_text, verified, llm)  # الطبقة 3: مراجعة القائمة كاملة قبل العرض
     result = {"options": verified, "note": note}
+    try:  # أكواد وعروض بطاقات المنصات اللي طلعت عندنا (اختياري: لو فشل نكمل بدونه)
+        result["offers"] = find_offers([o.get("platform") for o in verified], llm, search)
+    except Exception as exc:
+        print(f"offers failed: {type(exc).__name__}", file=sys.stderr)
     return result
 
 
@@ -1170,6 +1303,26 @@ def format_report(request_text: str, result: dict) -> str:
             lines.append(f"🔗 {o['url']}")
         lines.append(DIVIDER)
 
+    offers = result.get("offers") or {}
+    shown = [p for p in dict.fromkeys(o.get("platform") for o in options) if offers.get(p)]
+    if shown:
+        lines.append("🎟 أكواد الخصم وعروض البطاقات")
+        for p in shown:
+            lines.append(f"▪️ {p}")
+            for x in offers[p]:
+                if x["code"]:
+                    row = f"   الكود: {x['code']}"
+                    if x["card"]:
+                        row += f" (يشتغل مع {x['card']})"
+                else:
+                    row = f"   💳 {x['card']}"
+                if x["discount"]:
+                    row += f" - {x['discount']}"
+                lines.append(row)
+                extra = " | ".join(t for t in (x["conditions"], f"ينتهي {x['expires']}" if x["expires"] else "تاريخ الانتهاء غير معروف") if t)
+                lines.append(f"   ↳ {extra}")
+        lines.append("⚠️ العروض من مواقع البحث وتتغير بسرعة؛ تأكد من الكود والشروط عند الدفع.")
+        lines.append(DIVIDER)
     if result.get("note"):
         lines.append(result["note"])
     lines.append("📌 للمراقبة: أرسل «راقب» ورقم الخيار، مثل: راقب 1")
