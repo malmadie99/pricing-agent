@@ -960,3 +960,12 @@ def test_offers_status_reported_in_report():
     info = {}
     agent.find_offers(["نون"], llm=lambda p, s="": '{"offers": []}', search=OFFER_SEARCH, info=info)
     assert info["status"] == "empty"
+
+
+def test_cheapest_badge_skips_used_items():
+    used = {"name": "U", "price_sar": 600, "condition": "مستعمل", "platform": "أمازون", "url": "https://a/u"}
+    new = {"name": "N", "price_sar": 700, "condition": "جديد", "platform": "نون", "url": "https://n/n"}
+    rep = agent.format_report("سماعة سوني", {"options": [used, new]})
+    assert rep.index("🏆") > rep.index("2️⃣ N")  # الشارة على الجديد
+    rep2 = agent.format_report("سماعة سوني مستعمل", {"options": [used, new]})
+    assert rep2.index("🏆") < rep2.index("2️⃣ N")

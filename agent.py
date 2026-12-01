@@ -1300,10 +1300,13 @@ def format_report(request_text: str, result: dict) -> str:
         summary += f" | من {min(prices):g} إلى {max(prices):g} ريال"
     lines += [summary, DIVIDER]
 
+    # شارة «الأرخص» لأرخص منتج جديد (المستعمل ما ياخذها إلا إذا المستخدم طلب مستعمل أو كلهم مستعمل)
+    wants_used = looks_used(request_text)
+    best_i = next((k for k, x in enumerate(options, 1) if wants_used or x.get("condition") != "مستعمل"), 0)
     for i, o in enumerate(options, 1):
         num = NUM_EMOJI[i - 1] if i <= len(NUM_EMOJI) else f"{i})"
         lines.append(f"{num} {o.get('name', 'بدون اسم')}")
-        tag = "  🏆 الأرخص" if i == 1 and len(options) > 1 else ""
+        tag = "  🏆 الأرخص" if len(options) > 1 and i == best_i else ""
         mark = "✅ سعر من الصفحة" if o.get("price_verified") else "⚠️ تأكد من السعر في الرابط"
         pn = o.get("price_note") or ""
         if "ميزاني" in pn and not budget:
