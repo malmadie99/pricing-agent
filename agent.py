@@ -19,6 +19,7 @@ import requests
 # احتياط لو ما قدرنا نجيب قائمة النماذج من Google
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite",
                  "gemini-3-flash", "gemini-2.5-flash"]
+VERSION = "2.0.0"
 MAX_OPTIONS = int(os.environ.get("MAX_OPTIONS", "7"))
 PARALLEL_CHUNKS = int(os.environ.get("PARALLEL_CHUNKS", "3"))  # دفعات تنرسل للنموذج بنفس الوقت
 CHUNK = int(os.environ.get("CHUNK", "8"))  # عدد النتائج في كل طلب لـ Gemini
@@ -35,13 +36,14 @@ HELP_TEXT = (
     "أو أرسل رابط منتج أو صورته، وأدور لك عليه بأرخص سعر.\n"
     "يرجع لك 7 خيارات قابلة للشراء الفوري.\n\n"
     "بعد كل تقرير تطلع لك قائمة أرقام: مراقبة السعر، إعادة البحث، تعديل الطلب، تعديل المواقع.\n"
-    "أرسل 0 في أي وقت للقائمة."
+    "أرسل 0 في أي وقت للقائمة.\n\n"
+    f"الإصدار {VERSION}"
 )
 
 SYSTEM_PROMPT = """أنت وكيل تسعير لمحمد، ساكن في الخبر بالمنطقة الشرقية في السعودية.
 مهمتك: من نتائج البحث المرفقة فقط، اجمع كل صفحات المنتجات المرشحة (لين MAX_OPTIONS). فيه مرحلة تحقق بعدك تراجع السعر والتوفر والمطابقة، فلا تكون متشدد زيادة:
 - أي نتيجة تبدو صفحة منتج للجهاز المطلوب وفيها سعر (في page أو content) ضيفها.
-- استبعد بس: المقالات والأدلة وصفحات الأقسام، والمزادات، واللي مكتوب صراحة إنه نافد، وقطع الغيار والمستهلكات لحالها (إلا إذا طلبها المستخدم).
+- استبعد بس: المنتجات المستعملة والمجددة (نبي الجديد فقط)، والمقالات والأدلة وصفحات الأقسام، والمزادات، واللي مكتوب صراحة إنه نافد، وقطع الغيار والمستهلكات لحالها (إلا إذا طلبها المستخدم).
 - خذ السعر من page إذا موجود، وإلا من content. ممنوع تختلق سعر أو رابط، وممنوع الأسعار التقديرية: إذا الرقم مو مكتوب في النتيجة لا تحط المنتج.
 - لا تكرر نفس الرابط.
 
@@ -915,7 +917,7 @@ def research(request_text: str, sources=None, llm=gemini, search=tavily, extract
                 print(f"chunk {k // CHUNK} failed: {error_detail(raw)[:120]}", file=sys.stderr, flush=True)
                 if not verified:
                     raise raw  # ما عندنا شي نعرضه، نخلي إعادة المحاولة العامة تتصرف
-                note = "⚠️ خدمة الذكاء الاصطناعي مزدحمة الحين، فالنتائج أقل من العادة. جرّب \"2 أعد البحث\" بعد شوي."
+                note = "⚠️ خدمة الذكاء الاصطناعي مزدحمة الحين، فالنتائج أقل من العادة. جرّب \"3 أعد البحث\" بعد شوي."
                 stop = True
                 break
             result = parse_result("<json>" + raw + "</json>")
@@ -930,6 +932,10 @@ def research(request_text: str, sources=None, llm=gemini, search=tavily, extract
                 stop = True
                 break
 
+    before = len(verified)
+    verified = [o for o in verified if not is_used_option(o)]  # المنتجات الجديدة فقط
+    if before != len(verified):
+        print(f"used_dropped={before - len(verified)}", flush=True)
     verified = final_review(request_text, verified, llm)  # الطبقة 3: مراجعة القائمة كاملة قبل العرض
     result = {"options": verified, "note": note}
     try:  # أكواد وعروض بطاقات المنصات اللي طلعت عندنا (اختياري: لو فشل نكمل بدونه)
@@ -1250,10 +1256,15 @@ def _price_key(opt):
     return p if isinstance(p, (int, float)) else float("inf")
 
 
+def is_used_option(o: dict) -> bool:
+    return o.get("condition") == "مستعمل" or looks_used(o.get("name"), o.get("price_note"))
+
+
 def display_options(result: dict) -> list:
     """الخيارات بنفس الترتيب والترقيم اللي يشوفه المستخدم."""
-    # بدون سعر = مو قابل للشراء الفوري، نستبعده
-    options = [o for o in result.get("options", []) if isinstance(o.get("price_sar"), (int, float))]
+    # بدون سعر = مو قابل للشراء الفوري، والمستعمل مستبعد (المنتجات الجديدة فقط)
+    options = [o for o in result.get("options", []) if isinstance(o.get("price_sar"), (int, float))
+               and not is_used_option(o)]
     out, seen = [], set()
     for o in sorted(options, key=_price_key):
         # نفس المنتج بنفس السعر في نفس المنصة (روابط مختلفة) = تكرار
@@ -1549,13 +1560,13 @@ AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
 
 MENU = (
     "اختر رقم:\n"
-    "1 راقب سعر خيار\n"
-    "2 أعد البحث\n"
-    "3 عدّل الطلب\n"
-    "4 عدّل المواقع\n"
-    "5 قائمة المراقبة\n"
-    "6 بحث جديد\n"
-    "0 القائمة\n\n"
+    "0 القائمة\n"
+    "1 بحث جديد\n"
+    "2 مراقبة السعر\n"
+    "3 أعد البحث\n"
+    "4 عدّل الطلب\n"
+    "5 عدّل المواقع\n"
+    "6 قائمة المراقبة\n\n"
     "وتقدر ترسل رابط منتج أو صورته مباشرة."
 )
 
@@ -1696,7 +1707,7 @@ def handle_message(tg, state, msg: dict, research_fn=research, fetch=None, llm=g
         if not req:
             tg.send("ما قدرت أتعرف على المنتج من الصورة. اكتب اسمه أو أرسل رابطه.")
             return False
-        tg.send(f"المنتج اللي فهمته من الصورة: {req}\n(إذا مو صحيح، أرسل 3 بعد التقرير وعدّل الطلب، أو اكتب اسمه مع الصورة)")
+        tg.send(f"المنتج اللي فهمته من الصورة: {req}\n(إذا مو صحيح، أرسل 4 بعد التقرير وعدّل الطلب، أو اكتب اسمه مع الصورة)")
         do_search(tg, state, f"{req} {text}".strip(), research_fn)
         return True
 
@@ -1732,9 +1743,10 @@ def handle_message(tg, state, msg: dict, research_fn=research, fetch=None, llm=g
 
     # القائمة الرئيسية
     if len(numbers) == 1 and 1 <= numbers[0] <= 6:
-        choice = numbers[0]
+        # الترقيم الجديد (الإصدار 2): 1 بحث جديد، 2 مراقبة السعر، 3 أعد البحث، 4 عدّل الطلب، 5 المواقع، 6 قائمة المراقبة
+        choice = {1: "new", 2: "watch", 3: "redo", 4: "edit", 5: "sources", 6: "watches"}[numbers[0]]
         report, last = state.get("last_report", []), state.get("last_request")
-        if choice == 1:
+        if choice == "watch":
             if not report:
                 tg.send("ما فيه تقرير سابق. اكتب طلب بحث أول.")
                 return False
@@ -1743,22 +1755,22 @@ def handle_message(tg, state, msg: dict, research_fn=research, fetch=None, llm=g
                       else f"{i} {r['name']}" for i, r in enumerate(report, 1)]
             state["mode"] = "watch_pick"
             tg.send("\n".join(lines))
-        elif choice in (2, 3) and not last:
+        elif choice in ("redo", "edit") and not last:
             tg.send("ما فيه طلب سابق. اكتب طلب بحث أول.")
-        elif choice == 2:
+        elif choice == "redo":
             state["mode"] = ""
             do_search(tg, state, last, research_fn)
             return True
-        elif choice == 3:
+        elif choice == "edit":
             state["mode"] = "edit"
-            tg.send(f"طلبك الحالي:\n{last}\n\nاكتب التعديل، مثل: الميزانية 700، أو مستعمل بس، أو بدون ساعة ضغط.")
-        elif choice == 4:
+            tg.send(f"طلبك الحالي:\n{last}\n\nاكتب التعديل، مثل: الميزانية 700، أو لون أسود، أو بدون ساعة ضغط.")
+        elif choice == "sources":
             state["mode"] = "sources"
             tg.send(sources_text(state))
-        elif choice == 5:
+        elif choice == "watches":
             tg.send(list_watches(state) + ("\n\nأو أرسل رقم المنتج لإلغاء مراقبته." if state["watches"] else ""))
             state["mode"] = "unwatch_pick" if state["watches"] else ""
-        elif choice == 6:
+        elif choice == "new":
             state["mode"] = "new"
             tg.send("اكتب وش تبي تدور، أو أرسل رابط أو صورة منتج.")
         return False

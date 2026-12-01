@@ -88,7 +88,7 @@ def test_split_message():
 
 
 def test_run_ignores_strangers_and_acks_all():
-    tg = FakeTG([upd(1, "999", "فلتر"), upd(2, "111", "/start"), upd(9, "111", "6"), upd(3, "111", "فلتر جامبو")])
+    tg = FakeTG([upd(1, "999", "فلتر"), upd(2, "111", "/start"), upd(9, "111", "1"), upd(3, "111", "فلتر جامبو")])
     calls = []
     handled = agent.run(tg, research_fn=lambda t, **k: calls.append(t) or SAMPLE)
     assert handled == 1 and calls == ["فلتر جامبو"]  # الغريب ما ينفذ بحث
@@ -99,7 +99,7 @@ def test_run_ignores_strangers_and_acks_all():
 
 
 def test_run_survives_research_error():
-    tg = FakeTG([upd(1, "111", "6"), upd(5, "111", "طلب"), upd(2, "111", "6"), upd(6, "111", "طلب2")])
+    tg = FakeTG([upd(1, "111", "1"), upd(5, "111", "طلب"), upd(2, "111", "1"), upd(6, "111", "طلب2")])
 
     def boom(_, **k):
         raise ValueError("x")
@@ -271,7 +271,7 @@ def test_check_watches_price_drop_and_restock():
 
 
 def test_run_stores_last_report_and_persists():
-    tg = FakeTG([upd(2, "111", "6"), upd(1, "111", "فلتر")])
+    tg = FakeTG([upd(2, "111", "1"), upd(1, "111", "فلتر")])
     st = {"last_report": [], "watches": []}
     agent.run(tg, research_fn=lambda t, **k: SAMPLE, state=st, fetch=lambda u: {})
     user = st["users"]["111"]
@@ -298,17 +298,17 @@ def test_menu_flow_search_watch_research_edit():
     tg, st, calls, say = _chat()
     assert not say("هلا")
     assert agent.MENU in tg.sent[-1] and calls == []
-    say("6")
+    say("1")
     assert st["mode"] == "new"
     assert say("فلتر جامبو 3 مراحل")
     assert tg.sent[-1] == agent.MENU and st["last_request"] == "فلتر جامبو 3 مراحل"
-    say("١")  # راقب
+    say("٢")  # راقب
     assert st["mode"] == "watch_pick" and "أرسل رقمه" in tg.sent[-1]
     say("2")
     assert st["mode"] == "" and st["watches"][0]["url"] == "https://b"
-    assert say("2")  # أعد البحث
+    assert say("3")  # أعد البحث
     assert calls[-1][0] == "فلتر جامبو 3 مراحل"
-    say("3")
+    say("4")
     assert st["mode"] == "edit"
     assert say("الميزانية 700")
     assert calls[-1][0] == "فلتر جامبو 3 مراحل، مع التعديل: الميزانية 700"
@@ -316,32 +316,32 @@ def test_menu_flow_search_watch_research_edit():
 
 def test_menu_sources_toggle_applies_to_search():
     tg, st, calls, say = _chat()
-    say("4")
+    say("5")
     assert st["mode"] == "sources" and "✅ أمازون" in tg.sent[-1]
     say("6 8")  # حراج وإيباي
     assert "❌ حراج" in tg.sent[-1] and "حراج" not in st["sources"]
     say("0")
     assert st["mode"] == ""
-    say("6")
+    say("1")
     say("شاشة 27")
     assert "حراج" not in calls[-1][1] and "أمازون" in calls[-1][1]
 
 
 def test_sources_cannot_disable_all():
     tg, st, calls, say = _chat()
-    say("4")
+    say("5")
     say(" ".join(str(i) for i in range(1, len(agent.SOURCE_NAMES) + 1)))
     assert "لازم يبقى" in tg.sent[-1]
 
 
 def test_menu_unwatch_and_no_report_guards():
     tg, st, calls, say = _chat()
-    say("1")
-    assert "ما فيه تقرير" in tg.sent[-1]
     say("2")
+    assert "ما فيه تقرير" in tg.sent[-1]
+    say("3")
     assert "ما فيه طلب" in tg.sent[-1]
     st["watches"] = [{"name": "X", "url": "u", "price_sar": 1.0}]
-    say("5")
+    say("6")
     assert st["mode"] == "unwatch_pick"
     say("1")
     assert st["watches"] == []
@@ -360,7 +360,7 @@ def test_link_and_photo_requests():
 
 def test_session_keeps_listening_then_stops(monkeypatch):
     monkeypatch.setattr(agent, "SESSION_IDLE", timedelta(minutes=10))
-    batches = [[upd(1, "111", "6"), upd(3, "111", "فلتر")], [upd(2, "111", "2")], [], []]
+    batches = [[upd(1, "111", "1"), upd(3, "111", "فلتر")], [upd(2, "111", "3")], [], []]
     times = iter([0, 1, 2, 3, 4, 5, 30, 31, 40, 41])  # دقائق
 
     class TG(FakeTG):
@@ -396,7 +396,7 @@ def test_join_accept_and_member_search_isolated():
     agent.run(tg, research_fn=lambda t, **k: SAMPLE, state=st, fetch=lambda u: {})
     assert "222" in st["users"] and st["pending"] == []
     assert any(c == "222" and "تم قبولك" in m for c, m in tg.sent_to)
-    tg = FakeTG([_msg(4, "222", "6"), _msg(3, "222", "شاشة 27")])
+    tg = FakeTG([_msg(4, "222", "1"), _msg(3, "222", "شاشة 27")])
     agent.run(tg, research_fn=lambda t, **k: SAMPLE, state=st, fetch=lambda u: {})
     assert st["users"]["222"]["last_request"] == "شاشة 27"
     assert st["users"]["111"].get("last_request") is None  # كل واحد مستقل
@@ -406,8 +406,8 @@ def test_join_accept_and_member_search_isolated():
 def test_member_quota_and_admin_unlimited(monkeypatch):
     monkeypatch.setattr(agent, "USER_MONTHLY_SEARCHES", 1)
     st = {"users": {"222": {"name": "أحمد"}}, "pending": [], "usage": {}}
-    tg = FakeTG([_msg(11, "222", "6"), _msg(1, "222", "طلب1"), _msg(12, "222", "6"), _msg(2, "222", "طلب2"),
-                 _msg(13, "111", "6"), _msg(3, "111", "طلب3"), _msg(14, "111", "6"), _msg(4, "111", "طلب4")])
+    tg = FakeTG([_msg(11, "222", "1"), _msg(1, "222", "طلب1"), _msg(12, "222", "1"), _msg(2, "222", "طلب2"),
+                 _msg(13, "111", "1"), _msg(3, "111", "طلب3"), _msg(14, "111", "1"), _msg(4, "111", "طلب4")])
     calls = []
     agent.run(tg, research_fn=lambda t, **k: calls.append(t) or SAMPLE, state=st, fetch=lambda u: {})
     assert calls == ["طلب1", "طلب3", "طلب4"]
@@ -418,7 +418,7 @@ def test_member_quota_and_admin_unlimited(monkeypatch):
 def test_total_quota_blocks_everyone(monkeypatch):
     monkeypatch.setattr(agent, "MONTHLY_SEARCHES", 1)
     st = {"users": {}, "pending": [], "usage": {}}
-    tg = FakeTG([_msg(11, "111", "6"), _msg(1, "111", "طلب1"), _msg(12, "111", "6"), _msg(2, "111", "طلب2")])
+    tg = FakeTG([_msg(11, "111", "1"), _msg(1, "111", "طلب1"), _msg(12, "111", "1"), _msg(2, "111", "طلب2")])
     calls = []
     agent.run(tg, research_fn=lambda t, **k: calls.append(t) or SAMPLE, state=st, fetch=lambda u: {})
     assert calls == ["طلب1"] and "خلصت حصة البحث المجانية" in tg.sent[-1]
@@ -473,7 +473,7 @@ def test_wrong_key_starts_fresh(monkeypatch):
 
 def test_forever_mode_keeps_listening_until_loop_ends(monkeypatch):
     monkeypatch.setenv("LOOP_MINUTES", "60")
-    batches = [[], [upd(1, "111", "6")], [], [upd(2, "111", "طلب")], [], []]
+    batches = [[], [upd(1, "111", "1")], [], [upd(2, "111", "طلب")], [], []]
     minutes = iter([0, 5, 10, 20, 31, 40, 50, 61, 62, 63, 64, 65])
     class TG(FakeTG):
         def get_updates(self, offset=None, wait=0):
@@ -962,10 +962,11 @@ def test_offers_status_reported_in_report():
     assert info["status"] == "empty"
 
 
-def test_cheapest_badge_skips_used_items():
+def test_used_items_excluded_new_only():
     used = {"name": "U", "price_sar": 600, "condition": "مستعمل", "platform": "أمازون", "url": "https://a/u"}
+    used2 = {"name": "سماعة (مُستخدم - جيد جداً)", "price_sar": 610, "condition": "جديد", "platform": "أمازون", "url": "https://a/u2"}
     new = {"name": "N", "price_sar": 700, "condition": "جديد", "platform": "نون", "url": "https://n/n"}
-    rep = agent.format_report("سماعة سوني", {"options": [used, new]})
-    assert rep.index("🏆") > rep.index("2️⃣ N")  # الشارة على الجديد
-    rep2 = agent.format_report("سماعة سوني مستعمل", {"options": [used, new]})
-    assert rep2.index("🏆") < rep2.index("2️⃣ N")
+    shown = agent.display_options({"options": [used, used2, new]})
+    assert [o["name"] for o in shown] == ["N"]
+    rep = agent.format_report("سماعة سوني", {"options": [used, used2, new]})
+    assert "U" not in rep.split("\n")[3] and "مستعمل" not in rep and "🏆" not in rep  # خيار واحد بدون شارة
