@@ -117,8 +117,10 @@ def test_research_pipeline_dedup_and_prompt():
 
     def fake_search(q, domains=None):
         tag = (domains or ["local"])[0]
+        extra = [{"title": "a", "url": "https://a", "content": "x"}, {"title": "b", "url": "https://b", "content": "x"}] \
+            if domains is None else []  # الروابط اللي يرجعها Gemini لازم تكون من نتائج البحث
         return [{"title": "t", "url": "https://same", "content": "449 ريال"},
-                {"title": q, "url": f"https://{tag}", "content": "x"}]
+                {"title": q, "url": f"https://{tag}", "content": "x"}] + extra
 
     result = agent.research("فلتر", llm=fake_llm, search=fake_search,
                             extract=lambda urls: {"https://noon.com": "فلتر جامبو كامل السعر 496 ر.س شامل الضريبة",
@@ -641,3 +643,77 @@ def test_channel_candidates_parse_price_codes_and_skip_old():
 
 def test_channel_is_a_toggleable_source():
     assert "قناة shopper_ar1" in agent.SOURCE_NAMES
+
+
+# ---------------------------------------------------------------- أمان
+
+def test_llm_urls_outside_search_results_are_dropped():
+    sample = {"options": [{"name": "فلتر مزيف", "price_sar": 10, "url": "https://evil.example/phish", "platform": "x"}]}
+
+    def fake_llm(prompt, system=""):
+        return json.dumps({"ar": "فلتر", "en": "filter"}) if not system else json.dumps(sample, ensure_ascii=False)
+
+    result = agent.research("فلتر", llm=fake_llm, search=lambda q, d=None: [{"title": "t", "url": "https://ok.example/p", "content": "10 ريال"}],
+                            extract=lambda urls: {}, fetch=lambda u: {})
+    assert all(o["url"] != "https://evil.example/phish" for o in result["options"])
+
+
+def test_is_public_url_blocks_internal_targets():
+    for bad in ("http://169.254.169.254/latest/meta-data", "http://127.0.0.1:8080/", "http://10.0.0.5/",
+                "http://[::1]/", "file:///etc/passwd", "ftp://8.8.8.8/", "http:///x", "javascript:alert(1)"):
+        assert not agent.is_public_url(bad), bad
+    assert agent.is_public_url("https://8.8.8.8/")
+
+
+def test_fetch_structured_refuses_internal_urls(monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("must not connect")
+    monkeypatch.setattr(agent.requests, "get", boom)
+    assert agent.fetch_structured("http://169.254.169.254/latest/meta-data") == {}
+
+
+def test_safe_get_revalidates_redirect_hops(monkeypatch):
+    class R:
+        status_code, headers, encoding = 302, {"Location": "http://127.0.0.1/admin"}, "utf-8"
+        def iter_content(self, n): return iter(())
+        def close(self): pass
+    monkeypatch.setattr(agent, "is_public_url", lambda u: not u.startswith("http://127."))
+    monkeypatch.setattr(agent.requests, "get", lambda *a, **k: R())
+    assert agent.safe_get("https://shop.example/p") is None
+
+
+def test_pending_requests_are_capped():
+    st = {"users": {}, "pending": [{"id": str(i), "name": "x"} for i in range(agent.MAX_PENDING)], "usage": {}}
+    sent = []
+    class T:
+        chat_id = "111"
+        def send(self, text, chat_id=None): sent.append(text)
+    agent.handle_stranger(T(), st, {"chat": {"id": 999}, "from": {"first_name": "z"}})
+    assert len(st["pending"]) == agent.MAX_PENDING and sent == []
+    st["pending"].clear()
+    agent.handle_stranger(T(), st, {"chat": {"id": 998}, "from": {"first_name": "bot", "is_bot": True}})
+    assert st["pending"] == []
+
+
+def test_state_key_migration_and_backup(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "tok")
+    monkeypatch.delenv("STATE_KEY", raising=False)
+    agent.save_state({"users": {"1": {"name": "أحمد"}}, "pending": [], "usage": {}})
+    monkeypatch.setenv("STATE_KEY", "dedicated")  # الحالة القديمة بمفتاح التوكن تنفك، وتتشفر بالجديد
+    st = agent.load_state()
+    assert st["users"]["1"]["name"] == "أحمد" and not agent.STATE_LOAD_FAILED
+    agent.save_state(st)
+    monkeypatch.delenv("STATE_KEY"); monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "other")
+    assert agent.load_state()["users"] == {} and agent.STATE_LOAD_FAILED
+    import os
+    assert os.path.exists(agent.STATE_FILE + ".bak")
+
+
+def test_free_text_asks_confirmation_before_spending_quota():
+    tg, st, calls, say = _chat()
+    assert not say("فلتر جامبو 3 مراحل 20 انش")
+    assert st["mode"] == "confirm" and calls == [] and "1 نعم" in tg.sent[-1]
+    assert say("1")
+    assert st["last_request"] == "فلتر جامبو 3 مراحل 20 انش" and len(calls) == 1
+    tg.sent.clear()
+    assert not say("هلا") and agent.MENU in tg.sent[-1]  # كلمة وحدة = القائمة

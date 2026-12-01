@@ -133,7 +133,7 @@ class Telegram:
                 text=chunk,
                 disable_web_page_preview=True,
             )
-            time.sleep(2)  # تفادي حد الإرسال المتتالي
+            time.sleep(1.1)  # تيليجرام يسمح برسالة بالثانية للمحادثة
 
 
 def split_message(text: str, limit: int = TG_LIMIT):
@@ -567,12 +567,19 @@ def research(request_text: str, sources=None, llm=gemini, search=tavily, extract
 
     per_source = {}
     seen = set()
-    for name, q, domains in plan:
+
+    def _search(item):
+        name, q, domains = item
         try:
-            hits = search(q, domains)
+            return name, search(q, domains)
         except Exception as exc:
             print(f"search failed ({name}): {type(exc).__name__}", file=sys.stderr)
-            continue
+            return name, []
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=4) as search_pool:  # 16 بحث ورا بعض كانت أبطأ جزء، والترتيب محفوظ
+        search_out = list(search_pool.map(_search, plan))
+    for name, hits in search_out:
         for h in hits:
             url = h.get("url")
             if url and FOREIGN_STOREFRONT_RE.search(url):
@@ -686,7 +693,8 @@ def research(request_text: str, sources=None, llm=gemini, search=tavily, extract
             break
         result = parse_result("<json>" + raw + "</json>")
         options = result.get("options") if isinstance(result.get("options"), list) else []
-        options = [o for o in options if isinstance(o, dict) and o.get("url") and o["url"] not in seen_urls]
+        allowed = {r["url"] for r in chunk}  # نرفض أي رابط ما جا من نتائج البحث (حماية من حقن تعليمات في صفحة ويب)
+        options = [o for o in options if isinstance(o, dict) and o.get("url") in allowed and o["url"] not in seen_urls]
         seen_urls.update(o["url"] for o in options)
         print(f"chunk={k // CHUNK} options={len(options)}", flush=True)
         if options:
@@ -787,15 +795,58 @@ def parse_structured_price(html: str) -> dict:
     return out
 
 
+MAX_PAGE_BYTES = 2_000_000
+
+
+def is_public_url(url: str) -> bool:
+    """http/https فقط، وعنوان الخادم لازم يكون عام (يمنع 127.0.0.1 و 169.254.169.254 والشبكات الداخلية)."""
+    import ipaddress
+    import socket
+    from urllib.parse import urlparse
+    try:
+        p = urlparse(url)
+        if p.scheme not in ("http", "https") or not p.hostname:
+            return False
+        port = p.port or (443 if p.scheme == "https" else 80)
+        infos = socket.getaddrinfo(p.hostname, port, proto=socket.IPPROTO_TCP)
+        return bool(infos) and all(ipaddress.ip_address(i[4][0]).is_global for i in infos)
+    except Exception:
+        return False
+
+
+def safe_get(url: str, timeout: int = 15, hops: int = 4):
+    """GET بدون تتبع تحويلات تلقائي: نتحقق من كل قفزة، ونقرأ حد أقصى 2MB. يرجع (status, bytes, encoding) أو None."""
+    from urllib.parse import urljoin
+    for _ in range(hops):
+        if not is_public_url(url):
+            return None
+        r = requests.get(url, headers=BROWSER_HEADERS, timeout=timeout, allow_redirects=False, stream=True)
+        try:
+            loc = r.headers.get("Location")
+            if r.status_code in (301, 302, 303, 307, 308) and loc:
+                url = urljoin(url, loc)
+                continue
+            body = b""
+            for chunk in r.iter_content(65536):
+                body += chunk
+                if len(body) >= MAX_PAGE_BYTES:
+                    break
+            return r.status_code, body, r.encoding
+        finally:
+            r.close()
+    return None
+
+
 def fetch_structured(url: str) -> dict:
     try:
-        r = requests.get(url, headers=BROWSER_HEADERS, timeout=15)
-        if r.status_code != 200:
+        got = safe_get(url)
+        if not got or got[0] != 200:
             return {}
-        if not r.encoding or r.encoding.lower() in ("iso-8859-1", "latin-1", "ascii"):
-            r.encoding = "utf-8"  # بعض المواقع ما تحدد الترميز، فيطلع العربي رموز غريبة
-        return parse_structured_price(r.text)
-    except requests.RequestException:
+        status, body, enc = got
+        if not enc or enc.lower() in ("iso-8859-1", "latin-1", "ascii"):
+            enc = "utf-8"  # بعض المواقع ما تحدد الترميز، فيطلع العربي رموز غريبة
+        return parse_structured_price(body.decode(enc, errors="replace"))
+    except (requests.RequestException, LookupError):
         return {}
 
 
@@ -979,15 +1030,23 @@ def _fernet():
     """مفتاح التشفير مشتق من توكن البوت (سر موجود أصلاً)، فما نحتاج سر جديد."""
     import base64
     import hashlib
-    from cryptography.fernet import Fernet
-    secret = os.environ.get("STATE_KEY") or os.environ.get("TELEGRAM_BOT_TOKEN", "")
-    if not secret:
+    from cryptography.fernet import Fernet, MultiFernet
+    keys = []
+    # STATE_KEY (سر مستقل) أولاً للتشفير، وتوكن البوت يبقى للفك فقط عشان الترحيل ما يضيّع الحالة
+    for secret in (os.environ.get("STATE_KEY"), os.environ.get("TELEGRAM_BOT_TOKEN")):
+        if secret:
+            keys.append(Fernet(base64.urlsafe_b64encode(hashlib.sha256(("pricing-agent-state:" + secret).encode()).digest())))
+    if not keys:
         return None
-    key = base64.urlsafe_b64encode(hashlib.sha256(("pricing-agent-state:" + secret).encode()).digest())
-    return Fernet(key)
+    return MultiFernet(keys) if len(keys) > 1 else keys[0]
+
+
+STATE_LOAD_FAILED = False
 
 
 def load_state(path=None) -> dict:
+    global STATE_LOAD_FAILED
+    STATE_LOAD_FAILED = False
     path = path or STATE_FILE
     state = {}
     try:
@@ -1003,6 +1062,13 @@ def load_state(path=None) -> dict:
             state = {}
     except Exception as exc:
         print(f"state unreadable ({type(exc).__name__}), starting fresh", file=sys.stderr)
+        STATE_LOAD_FAILED = True
+        try:  # نحفظ نسخة قبل ما الحفظ التالي يكتب فوقه
+            import shutil
+            if not os.path.exists(path + ".bak"):
+                shutil.copyfile(path, path + ".bak")
+        except OSError:
+            pass
         state = {}
     return normalize_state(state)
 
@@ -1302,6 +1368,10 @@ def handle_message(tg, state, msg: dict, research_fn=research, fetch=None, llm=g
     if mode == "sources" and numbers:
         tg.send(toggle_sources(state, numbers))
         return False
+    if mode == "confirm" and numbers == [1] and state.get("confirm_text"):
+        state["mode"], req = "", state.pop("confirm_text")
+        do_search(tg, state, req, research_fn)
+        return True
     if mode == "edit" and text and not numbers:
         state["mode"] = ""
         do_search(tg, state, f"{state.get('last_request', '')}، مع التعديل: {text}", research_fn)
@@ -1365,6 +1435,10 @@ def handle_message(tg, state, msg: dict, research_fn=research, fetch=None, llm=g
     if mode == "new":
         do_search(tg, state, text, research_fn)
         return True
+    if len(text.split()) >= 3:  # يشبه طلب شراء: نأكد قبل ما نصرف من حصة البحث
+        state["mode"], state["confirm_text"] = "confirm", text
+        tg.send(f"أبحث لك عن:\n{text}\n\n1 نعم ابحث\n0 لا، القائمة")
+        return False
     tg.send("هلا 👋\n\n" + MENU)
     return False
 
@@ -1467,16 +1541,23 @@ def handle_admin(tg, state, text) -> bool:
     return True
 
 
+MAX_PENDING = 10
+
+
 def handle_stranger(tg, state, msg) -> None:
     chat = msg.get("chat") or {}
     cid = str(chat.get("id", ""))
     frm = msg.get("from") or {}
+    if frm.get("is_bot"):
+        return
     name = " ".join(x for x in (frm.get("first_name"), frm.get("last_name")) if x) or "بدون اسم"
     if frm.get("username"):
         name += f" (@{frm['username']})"
     if any(p["id"] == cid for p in state["pending"]):
         tg.send("طلبك وصل لمحمد وينتظر موافقته.", chat_id=cid)
         return
+    if len(state["pending"]) >= MAX_PENDING:
+        return  # طلبات انضمام كثيرة معلقة: نتجاهل الجديد بصمت بدل إغراق المدير بإشعارات
     state["pending"].append({"id": cid, "name": name})
     n = len(state["pending"])
     how = "قبول، أو رفض" if n == 1 else f"قبول {n}، أو رفض {n}"
@@ -1520,6 +1601,12 @@ def run(tg: Telegram, research_fn=research, state=None, fetch=None, llm=gemini, 
     """يعالج الرسائل، ولو فيه محادثة شغالة يبقى يستقبل الردود فوراً لين 10 دقايق بدون رسائل."""
     clock = clock or _now
     state = normalize_state(state, tg.chat_id) if state is not None else load_state()
+    if state is not None and STATE_LOAD_FAILED:
+        try:
+            tg.send("⚠️ ما قدرت أفك تشفير ملف الحالة (يمكن تغيّر التوكن أو STATE_KEY). بدأت من الصفر، "
+                    "والنسخة القديمة محفوظة في state/state.enc.bak. الأعضاء والمراقبة لازم تنضاف من جديد أو تُسترجع.")
+        except Exception:
+            pass
     start, last_activity, handled, first = clock(), None, 0, True
     # وضع التشغيل الدائم: يبقى يستقبل لين يخلص وقت التشغيلة، وبعدها الـ workflow يشغّل اللي بعدها
     forever = timedelta(minutes=int(os.environ.get("LOOP_MINUTES", "0")))
