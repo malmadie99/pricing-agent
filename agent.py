@@ -24,7 +24,7 @@ PARALLEL_CHUNKS = int(os.environ.get("PARALLEL_CHUNKS", "3"))  # دفعات تن
 CHUNK = int(os.environ.get("CHUNK", "8"))  # عدد النتائج في كل طلب لـ Gemini
 DIRECT_PAGES = int(os.environ.get("DIRECT_PAGES", "50"))
 TIME_BUDGET = int(os.environ.get("TIME_BUDGET", "150"))  # ثواني قبل ما نوقف البحث الإضافي  # صفحات نقرأ سعرها مباشرة
-SAUDI_SOURCES = {"أمازون", "نون", "سلة", "زد", "متاجر سعودية", "حراج"}
+SAUDI_SOURCES = {"أمازون", "نون", "سلة", "زد", "متاجر سعودية", "حراج"}  # + المصادر المتخصصة (تنضاف تحت)
 TG_LIMIT = 3900  # حد تيليجرام 4096 حرف، نخلي هامش
 KSA = timezone(timedelta(hours=3))
 
@@ -92,6 +92,30 @@ SOURCES = [
     ("علي إكسبريس", ["aliexpress.com"], ("en",)),
     ("علي بابا", ["alibaba.com"], ("en",)),
 ]
+
+
+# مصادر متخصصة تنضاف تلقائياً حسب تصنيف المنتج (ما تظهر في قائمة التفعيل، والبوت يختارها بنفسه).
+# كل مصدر: (الاسم، النطاقات، اللغات). النطاق اللي ما يرجع نتائج ما يضر، يرجع فاضي.
+SPECIALTY_SOURCES = {
+    "electronics": [("جرير", ["jarir.com"], ("ar", "en")), ("إكسترا", ["extra.com"], ("ar", "en")),
+                    ("بلاك بوكس", ["blackbox.com.sa"], ("ar", "en")), ("سوق مفتوح", ["sa.opensooq.com"], ("ar",))],
+    "appliances": [("إكسترا", ["extra.com"], ("ar", "en")), ("جرير", ["jarir.com"], ("ar", "en")),
+                   ("لولو", ["luluhypermarket.com"], ("ar", "en")), ("كارفور", ["carrefourksa.com"], ("ar",))],
+    "furniture": [("آيكيا", ["ikea.com"], ("ar", "en")), ("هوم سنتر", ["homecentre.com"], ("ar", "en")),
+                  ("دانوب", ["danube.sa"], ("ar",)), ("سوق مفتوح", ["sa.opensooq.com"], ("ar",))],
+    "tools": [("ساكو", ["saco.sa"], ("ar", "en")), ("دانوب", ["danube.sa"], ("ar",)),
+              ("سوق مفتوح", ["sa.opensooq.com"], ("ar",))],
+    "auto": [("سوق مفتوح", ["sa.opensooq.com"], ("ar",)), ("ساكو", ["saco.sa"], ("ar",))],
+    "fashion": [("نمشي", ["namshi.com"], ("ar", "en")), ("6thStreet", ["6thstreet.com"], ("ar", "en"))],
+    "beauty_health": [("النهدي", ["nahdionline.com"], ("ar", "en")), ("نمشي", ["namshi.com"], ("ar", "en"))],
+    "baby": [("مامز ورلد", ["mumzworld.com"], ("ar", "en")), ("هوم سنتر", ["homecentre.com"], ("ar",))],
+    "grocery": [("كارفور", ["carrefourksa.com"], ("ar",)), ("لولو", ["luluhypermarket.com"], ("ar", "en")),
+                ("دانوب", ["danube.sa"], ("ar",))],
+}
+CATEGORIES = set(SPECIALTY_SOURCES) | {"other"}
+SPECIALTY_NAMES = {name for lst in SPECIALTY_SOURCES.values() for name, _, _ in lst}
+SAUDI_SOURCES |= SPECIALTY_NAMES
+MAX_QUERIES = int(os.environ.get("MAX_QUERIES", "28"))  # سقف استعلامات Tavily للبحث الواحد (كل استعلام = رصيد)
 
 
 # ---------------------------------------------------------------- تيليجرام
@@ -165,7 +189,10 @@ TAVILY_URL = "https://api.tavily.com/search"
 TAVILY_EXTRACT_URL = "https://api.tavily.com/extract"
 # نسخ المتاجر لدول ثانية (أسعارها بعملة ثانية وغالباً ما توصل السعودية)
 FOREIGN_STOREFRONT_RE = re.compile(
-    r"noon\.com/(?!saudi)[a-z]+-(?:ar|en)/|amazon\.(?!sa\b)[a-z.]+/|trendyol\.com/(?!ar/|en/)", re.I
+    r"noon\.com/(?!saudi)[a-z]+-(?:ar|en)/|amazon\.(?!sa\b)[a-z.]+/|trendyol\.com/(?!ar/|en/)"
+    r"|namshi\.com/(?!sa)[a-z]{2,3}-|6thstreet\.com/(?!sa)[a-z]{2,3}[-/]|mumzworld\.com/(?!sa)[a-z]{2,3}-"
+    r"|homecentre\.com/(?!sa)[a-z]{2,3}/|luluhypermarket\.com/[a-z]+-(?!sa)|ikea\.com/(?!sa)[a-z]{2,3}/",
+    re.I
 )
 # صفحات بحث أو أقسام أو مقارنة أسعار: مو صفحة منتج تقدر تشتري منها مباشرة
 NON_PRODUCT_URL_RE = re.compile(
@@ -193,9 +220,13 @@ UNAVAILABLE_RE = re.compile(
 MAX_PAGES = int(os.environ.get("MAX_PAGES", "25"))  # كل 5 صفحات = رصيد واحد من Tavily
 PRICE_RE = re.compile(r"(?:SAR|SR|ر\.?\s?س|ريال)\s*[\d٠-٩][\d٠-٩,.]*|[\d٠-٩][\d٠-٩,.]*\s*(?:SAR|SR|ر\.?\s?س|ريال)", re.I)
 
-QUERY_PROMPT = """حوّل طلب الشراء التالي لعبارتي بحث قصيرة عن المنتج نفسه (اسم المنتج وأهم مواصفاته فقط، بدون الميزانية):
+QUERY_PROMPT = """افهم طلب الشراء التالي كخبير مشتريات في السوق السعودي، وحوّله لعبارتي بحث قصيرة عن المنتج نفسه (اسم المنتج وأهم مواصفاته فقط، بدون الميزانية):
 وحدة بالعربي ووحدة بالإنجليزي.
-رجّع JSON فقط: {"ar": "...", "en": "..."}
+وحدد كمان:
+- category: واحد بالضبط من: electronics (جوالات وكمبيوترات وكاميرات وسماعات وألعاب)، appliances (أجهزة منزلية وفلاتر مياه ومكيفات)، furniture (أثاث وديكور ومفروشات)، tools (عدد وأدوات ومعدات ومواد بناء)، auto (قطع سيارات وإكسسوارات)، fashion (ملابس وأحذية وشنط)، beauty_health (عطور وعناية ومستلزمات صحية)، baby (أطفال وألعاب أطفال)، grocery (مواد غذائية ومنزلية)، other
+- brand و model: إذا مذكورين أو ظاهرين في الطلب، وإلا نص فاضي. لا تخمّن.
+- alt_ar: لين اسمين عربيين بديلين يستخدمهم السعوديين لنفس المنتج (تسمية شائعة أو مرادف)، وإلا قائمة فاضية.
+رجّع JSON فقط: {"ar": "...", "en": "...", "category": "...", "brand": "", "model": "", "alt_ar": []}
 
 طلب الشراء:
 """
@@ -429,7 +460,7 @@ def price_snippets(text: str, head: int = 500, window: int = 180, max_hits: int 
 
 
 def product_terms(request_text: str, llm=gemini) -> dict:
-    """عبارة بحث عربية وإنجليزية للمنتج."""
+    """فهم المنتج: عبارة بحث عربية وإنجليزية + التصنيف والماركة والموديل وأسماء بديلة."""
     raw = llm(QUERY_PROMPT + request_text).strip()
     try:
         data = json.loads(raw)
@@ -441,7 +472,17 @@ def product_terms(request_text: str, llm=gemini) -> dict:
             v = data.get(lang)
             if isinstance(v, str) and v.strip():
                 terms[lang] = v.strip()
-    if not terms:
+        cat = data.get("category")
+        if isinstance(cat, str) and cat.strip().lower() in CATEGORIES:
+            terms["category"] = cat.strip().lower()
+        for k in ("brand", "model"):
+            v = data.get(k)
+            if isinstance(v, str) and v.strip():
+                terms[k] = v.strip()[:60]
+        alts = [a.strip() for a in (data.get("alt_ar") or []) if isinstance(a, str) and a.strip()]
+        if alts:
+            terms["alt_ar"] = alts[:2]
+    if "ar" not in terms and "en" not in terms:
         print("terms unparsed", file=sys.stderr)
     terms.setdefault("ar", request_text)
     terms.setdefault("en", terms["ar"])
@@ -449,12 +490,11 @@ def product_terms(request_text: str, llm=gemini) -> dict:
 
 
 def plan_queries(request_text: str, llm=gemini, enabled=None, terms=None) -> list:
-    """استعلام لكل مصدر مفعّل ولكل لغة: [(المصدر، الاستعلام، النطاقات)]"""
+    """استعلام لكل مصدر مفعّل ولكل لغة: [(المصدر، الاستعلام، النطاقات)].
+    فوقها: مصادر متخصصة حسب تصنيف المنتج، واستعلام بالماركة والموديل، واستعلام بالاسم الشائع البديل."""
     terms = terms or product_terms(request_text, llm)
-    plan = []
-    for name, domains, langs in SOURCES:
-        if enabled is not None and name not in enabled:
-            continue
+
+    def add(plan, name, domains, langs):
         for lang in langs:
             q = terms[lang]
             if domains is None:  # المتاجر السعودية المحلية بدون تحديد موقع
@@ -462,7 +502,26 @@ def plan_queries(request_text: str, llm=gemini, enabled=None, terms=None) -> lis
             else:
                 q += " سعر" if lang == "ar" else " price buy"
             plan.append((name, q, domains))
-    return plan
+
+    plan = []
+    for name, domains, langs in SOURCES:
+        if enabled is not None and name not in enabled:
+            continue
+        add(plan, name, domains, langs)
+    # تعمّق: بحث الماركة والموديل والاسم الشائع في المتاجر السعودية العامة
+    if enabled is None or "متاجر سعودية" in enabled:
+        if terms.get("brand") and terms.get("model"):
+            plan.append(("متاجر سعودية", f"{terms['brand']} {terms['model']} سعر ريال السعودية", None))
+        for alt in terms.get("alt_ar", [])[:1]:
+            plan.append(("متاجر سعودية", f"{alt} سعر ريال متجر السعودية", None))
+    # المصادر المتخصصة حسب التصنيف (تلقائية، ما تتأثر بقائمة التفعيل)
+    done = {(n, tuple(d) if d else None) for n, _, d in plan}
+    for name, domains, langs in SPECIALTY_SOURCES.get(terms.get("category"), []):
+        if (name, tuple(domains)) in done:
+            continue
+        done.add((name, tuple(domains)))
+        add(plan, name, domains, langs)
+    return plan[:MAX_QUERIES]
 
 
 # ---------------------------------------------------------------- قنوات تيليجرام
@@ -1532,7 +1591,7 @@ def handle_message(tg, state, msg: dict, research_fn=research, fetch=None, llm=g
 
 # ---------------------------------------------------------------- المستخدمين
 
-MONTHLY_SEARCHES = int(os.environ.get("MONTHLY_SEARCHES", "48"))   # حصة Tavily المجانية تقريباً
+MONTHLY_SEARCHES = int(os.environ.get("MONTHLY_SEARCHES", "32"))   # حصة Tavily المجانية تقريباً
 USER_MONTHLY_SEARCHES = int(os.environ.get("USER_MONTHLY_SEARCHES", "5"))  # لكل عضو غير المدير
 OPEN_ACCESS = os.environ.get("OPEN_ACCESS", "1") == "1"          # أي أحد يفتح البوت يقدر يبحث بدون موافقة
 OPEN_MAX_USERS = int(os.environ.get("OPEN_MAX_USERS", "300"))    # سقف الأعضاء عشان ما يتضخم ملف الحالة

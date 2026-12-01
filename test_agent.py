@@ -790,3 +790,35 @@ def test_final_review_fails_open_and_never_empties():
     assert agent.final_review("طلب", opts, llm=boom) == opts
     assert agent.final_review("طلب", opts, llm=lambda p, s="": '{"checks": [{"i": 0, "keep": false}, {"i": 1, "keep": false}]}') == opts
     assert agent.final_review("طلب", opts[:1], llm=boom) == opts[:1]
+
+
+def test_product_terms_understands_category_brand_alt():
+    raw = json.dumps({"ar": "مكيف سبليت", "en": "split ac", "category": "Appliances", "brand": "LG",
+                      "model": "S4-Q18", "alt_ar": ["مكيف جداري", "", 5, "سبليت", "ثالث"]}, ensure_ascii=False)
+    t = agent.product_terms("مكيف", llm=lambda p, s="": raw)
+    assert t["category"] == "appliances" and t["brand"] == "LG" and t["model"] == "S4-Q18"
+    assert t["alt_ar"] == ["مكيف جداري", "سبليت"]
+    bad = agent.product_terms("x", llm=lambda p, s="": '{"ar":"a","en":"b","category":"weird"}')
+    assert "category" not in bad  # تصنيف خارج القائمة يتجاهل
+
+
+def test_plan_adds_specialty_sources_model_and_alt_queries():
+    t = {"ar": "مكيف", "en": "ac", "category": "appliances", "brand": "LG", "model": "S4", "alt_ar": ["سبليت"]}
+    plan = agent.plan_queries("x", terms=t)
+    names = [n for n, _, _ in plan]
+    assert "إكسترا" in names and "جرير" in names and "كارفور" in names
+    assert any("LG S4" in q for _, q, _ in plan) and any(q.startswith("سبليت") for _, q, _ in plan)
+    assert len(plan) <= agent.MAX_QUERIES
+    # بدون تصنيف: الخطة الأساسية فقط (16)
+    assert len(agent.plan_queries("x", terms={"ar": "a", "en": "b"})) == 16
+    # المصادر المتخصصة تنحسب سعودية، وسقف الاستعلامات يتحترم
+    assert agent.SPECIALTY_NAMES <= agent.SAUDI_SOURCES
+    assert len(agent.plan_queries("x", terms=t)) <= 28
+
+
+def test_plan_respects_cap_and_enabled(monkeypatch):
+    monkeypatch.setattr(agent, "MAX_QUERIES", 10)
+    t = {"ar": "a", "en": "b", "category": "electronics"}
+    assert len(agent.plan_queries("x", terms=t)) == 10
+    only = agent.plan_queries("x", enabled=["نون"], terms={"ar": "a", "en": "b"})
+    assert {n for n, _, _ in only} == {"نون"}
