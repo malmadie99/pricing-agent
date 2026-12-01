@@ -15,6 +15,7 @@ def tmp_state(tmp_path, monkeypatch):
     monkeypatch.setattr(agent, "RETRY_WAIT", 0)
     monkeypatch.setattr(agent, "CHANNELS", [])  # الاختبارات ما تتصل بتيليجرام
     monkeypatch.setattr(agent, "SESSION_IDLE", timedelta(0))  # الاختبارات ما تنتظر جلسة
+    monkeypatch.setattr(agent, "OPEN_ACCESS", False)  # الاختبارات القديمة تفترض الموافقة اليدوية
 
 
 class FakeTG:
@@ -717,3 +718,29 @@ def test_free_text_asks_confirmation_before_spending_quota():
     assert st["last_request"] == "فلتر جامبو 3 مراحل 20 انش" and len(calls) == 1
     tg.sent.clear()
     assert not say("هلا") and agent.MENU in tg.sent[-1]  # كلمة وحدة = القائمة
+
+
+def test_open_access_auto_joins_and_protects_admin_quota(monkeypatch):
+    monkeypatch.setattr(agent, "OPEN_ACCESS", True)
+    st = {"users": {}, "pending": [], "usage": {}}
+    sent = []
+    class T:
+        chat_id = "111"
+        def send(self, text, chat_id=None): sent.append((chat_id, text))
+    assert agent.handle_stranger(T(), st, {"chat": {"id": 222}, "from": {"first_name": "س"}}) is True
+    assert "222" in st["users"] and st["pending"] == [] and sent[0][0] == "222"
+    # البوتات تنتجاهل
+    assert agent.handle_stranger(T(), st, {"chat": {"id": 223}, "from": {"first_name": "b", "is_bot": True}}) is False
+    assert "223" not in st["users"]
+    # سقف الأعضاء
+    monkeypatch.setattr(agent, "OPEN_MAX_USERS", 1)
+    assert agent.handle_stranger(T(), st, {"chat": {"id": 224}, "from": {"first_name": "ز"}}) is False
+    assert "224" not in st["users"]
+    # الغريب ما يستهلك البحوث المحجوزة للمدير
+    monkeypatch.setattr(agent, "MONTHLY_SEARCHES", 20)
+    monkeypatch.setattr(agent, "ADMIN_RESERVE", 5)
+    monkeypatch.setattr(agent, "USER_MONTHLY_SEARCHES", 99)
+    u = agent.ChatTG(T(), st, "222", False)
+    st["usage"] = {"month": agent._now().strftime("%Y-%m"), "total": 15, "by_user": {}}
+    assert u.quota_error() is not None
+    assert agent.ChatTG(T(), st, "111", True).quota_error() is None

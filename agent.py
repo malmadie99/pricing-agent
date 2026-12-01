@@ -1447,6 +1447,9 @@ def handle_message(tg, state, msg: dict, research_fn=research, fetch=None, llm=g
 
 MONTHLY_SEARCHES = int(os.environ.get("MONTHLY_SEARCHES", "48"))   # حصة Tavily المجانية تقريباً
 USER_MONTHLY_SEARCHES = int(os.environ.get("USER_MONTHLY_SEARCHES", "5"))  # لكل عضو غير المدير
+OPEN_ACCESS = os.environ.get("OPEN_ACCESS", "1") == "1"          # أي أحد يفتح البوت يقدر يبحث بدون موافقة
+OPEN_MAX_USERS = int(os.environ.get("OPEN_MAX_USERS", "300"))    # سقف الأعضاء عشان ما يتضخم ملف الحالة
+ADMIN_RESERVE = int(os.environ.get("ADMIN_RESERVE", "12"))       # بحوث محجوزة لمحمد ما يستهلكها الغرباء
 ADMIN_RE = re.compile(r"^(قبول|اقبل|موافق|رفض|ارفض|احذف عضو|حذف عضو)\s*(\d*)$")
 
 
@@ -1474,6 +1477,8 @@ class ChatTG:
         u = self._usage()
         if u["total"] >= MONTHLY_SEARCHES:
             return "خلصت حصة البحث المجانية لهذا الشهر لكل الأعضاء. ترجع أول الشهر الجاي."
+        if not self.is_admin and u["total"] >= MONTHLY_SEARCHES - ADMIN_RESERVE:
+            return "خلصت حصة البحث المفتوحة لهذا الشهر. ترجع أول الشهر الجاي."
         if not self.is_admin and u["by_user"].get(self.chat_id, 0) >= USER_MONTHLY_SEARCHES:
             return f"خلصت حصتك لهذا الشهر ({USER_MONTHLY_SEARCHES} بحوث). ترجع أول الشهر الجاي."
         return None
@@ -1544,25 +1549,34 @@ def handle_admin(tg, state, text) -> bool:
 MAX_PENDING = 10
 
 
-def handle_stranger(tg, state, msg) -> None:
+def handle_stranger(tg, state, msg) -> bool:
+    """يرجع True لو انضاف كعضو تلقائياً (وضع الوصول المفتوح)؛ رسالته الأولى ترد عليها التحية بس."""
     chat = msg.get("chat") or {}
     cid = str(chat.get("id", ""))
     frm = msg.get("from") or {}
     if frm.get("is_bot"):
-        return
+        return False
     name = " ".join(x for x in (frm.get("first_name"), frm.get("last_name")) if x) or "بدون اسم"
     if frm.get("username"):
         name += f" (@{frm['username']})"
+    if OPEN_ACCESS:
+        if len(state["users"]) >= OPEN_MAX_USERS:
+            tg.send("البوت وصل أقصى عدد مستخدمين حالياً، جرّب بعدين.", chat_id=cid)
+            return False
+        user_state(state, cid, name)
+        tg.send("هلا! 👋 تقدر تبحث مباشرة.\n\n" + HELP_TEXT, chat_id=cid)
+        return True
     if any(p["id"] == cid for p in state["pending"]):
         tg.send("طلبك وصل لمحمد وينتظر موافقته.", chat_id=cid)
-        return
+        return False
     if len(state["pending"]) >= MAX_PENDING:
-        return  # طلبات انضمام كثيرة معلقة: نتجاهل الجديد بصمت بدل إغراق المدير بإشعارات
+        return False  # طلبات انضمام كثيرة معلقة: نتجاهل الجديد بصمت بدل إغراق المدير بإشعارات
     state["pending"].append({"id": cid, "name": name})
     n = len(state["pending"])
     how = "قبول، أو رفض" if n == 1 else f"قبول {n}، أو رفض {n}"
     tg.send(f"🔔 {name} يبي يستخدم وكيل التسعير.\nأرسل كلمة: {how}")
     tg.send("هلا! أرسلت طلبك لمحمد، وبيوصلك إشعار إذا وافق.", chat_id=cid)
+    return False
 
 
 # ---------------------------------------------------------------- التشغيل
@@ -1634,8 +1648,8 @@ def run(tg: Telegram, research_fn=research, state=None, fetch=None, llm=gemini, 
                         pass
                     elif handle_message(ctg, user, msg, research_fn, fetch, llm):
                         handled += 1
-                else:
-                    handle_stranger(tg, state, msg)
+                elif handle_stranger(tg, state, msg):
+                    last_activity = clock()  # عضو جديد (وصول مفتوح): نبدأ جلسة استماع له
             except Exception as exc:  # نكمل باقي الرسائل حتى لو وحدة فشلت
                 detail = error_detail(exc)
                 print(f"update {uid} failed: {detail}", file=sys.stderr, flush=True)

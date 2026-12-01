@@ -87,3 +87,10 @@
 pip install -r requirements.txt pytest
 pytest -q
 ```
+
+## الوصول المفتوح
+
+افتراضياً (`OPEN_ACCESS=1`) أي أحد يفتح رابط البوت يصير عضو تلقائياً بدون موافقة، بحصة `USER_MONTHLY_SEARCHES` بحوث شهرياً.
+- `ADMIN_RESERVE` (افتراضي 12) بحوث من الحصة الكلية محجوزة للمدير ما يستهلكها الغرباء.
+- `OPEN_MAX_USERS` (افتراضي 300) سقف عدد الأعضاء.
+- لإرجاع الموافقة اليدوية: `OPEN_ACCESS=0` في env الـ workflow.
