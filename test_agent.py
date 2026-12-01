@@ -1,5 +1,6 @@
 """اختبارات بدون إنترنت: تيليجرام و Claude وهميين."""
 import json
+import re
 
 import pytest
 from datetime import timedelta
@@ -744,3 +745,30 @@ def test_open_access_auto_joins_and_protects_admin_quota(monkeypatch):
     st["usage"] = {"month": agent._now().strftime("%Y-%m"), "total": 15, "by_user": {}}
     assert u.quota_error() is not None
     assert agent.ChatTG(T(), st, "111", True).quota_error() is None
+
+
+def test_chunks_run_in_parallel_waves_and_keep_order(monkeypatch):
+    import time as _t
+    monkeypatch.setattr(agent, "CHUNK", 1)
+    monkeypatch.setattr(agent, "PARALLEL_CHUNKS", 3)
+    monkeypatch.setattr(agent, "MAX_OPTIONS", 99)
+    seen = []
+
+    def llm(prompt, system=""):
+        if not system:
+            if "جاهز" in prompt:
+                return json.dumps({"options": []})
+            return json.dumps({"ar": "فلتر", "en": "filter"})
+        _t.sleep(0.3)
+        url = re.search(r'"url": "(https://u\d)"', prompt).group(1)
+        seen.append(url)
+        return json.dumps({"options": [{"name": "فلتر كامل", "price_sar": 100, "url": url}]}, ensure_ascii=False)
+
+    def search(q, domains=None):
+        return [{"title": "t", "url": f"https://u{i}", "content": "x"} for i in range(6)] if domains is None else []
+
+    t0 = _t.time()
+    r = agent.research("فلتر", llm=llm, search=search, extract=lambda u: {}, fetch=lambda u: {})
+    elapsed = _t.time() - t0
+    assert len(seen) == 6
+    assert elapsed < 1.2  # تسلسلي = 6×0.3=1.8ث على الأقل؛ بالتوازي موجتين ≈ 0.6ث

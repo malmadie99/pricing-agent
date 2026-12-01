@@ -20,6 +20,7 @@ import requests
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite",
                  "gemini-3-flash", "gemini-2.5-flash"]
 MAX_OPTIONS = int(os.environ.get("MAX_OPTIONS", "7"))
+PARALLEL_CHUNKS = int(os.environ.get("PARALLEL_CHUNKS", "3"))  # دفعات تنرسل للنموذج بنفس الوقت
 CHUNK = int(os.environ.get("CHUNK", "8"))  # عدد النتائج في كل طلب لـ Gemini
 DIRECT_PAGES = int(os.environ.get("DIRECT_PAGES", "50"))
 TIME_BUDGET = int(os.environ.get("TIME_BUDGET", "150"))  # ثواني قبل ما نوقف البحث الإضافي  # صفحات نقرأ سعرها مباشرة
@@ -387,18 +388,27 @@ def tavily(query: str, domains=None) -> list:
 
 
 def tavily_extract(urls: list) -> dict:
-    """يفتح صفحات المنتجات ويرجع نصها: {url: text}"""
+    """يفتح صفحات المنتجات ويرجع نصها: {url: text}. الدفعات (5 روابط) تنرسل بالتوازي."""
+    from concurrent.futures import ThreadPoolExecutor
+    key = os.environ["TAVILY_API_KEY"]
+    batches = [urls[k:k + 5] for k in range(0, len(urls), 5)]
+
+    def _one(batch):
+        try:
+            r = requests.post(TAVILY_EXTRACT_URL, json={"api_key": key, "urls": batch, "extract_depth": "basic"},
+                              timeout=60)
+            r.raise_for_status()
+            return r.json().get("results", [])
+        except requests.RequestException as exc:
+            print(f"extract batch failed: {type(exc).__name__}", file=sys.stderr)
+            return []
+
     pages = {}
-    for k in range(0, len(urls), 20):  # حد Tavily 20 رابط بالطلب
-        r = requests.post(
-            TAVILY_EXTRACT_URL,
-            json={"api_key": os.environ["TAVILY_API_KEY"], "urls": urls[k:k + 20], "extract_depth": "basic"},
-            timeout=90,
-        )
-        r.raise_for_status()
-        for item in r.json().get("results", []):
-            if item.get("url") and item.get("raw_content"):
-                pages[item["url"]] = item["raw_content"]
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        for items in pool.map(_one, batches):
+            for item in items:
+                if item.get("url") and item.get("raw_content"):
+                    pages[item["url"]] = item["raw_content"]
     return pages
 
 
@@ -671,36 +681,53 @@ def research(request_text: str, sources=None, llm=gemini, search=tavily, extract
     # والصغيرة تمشي. ونوقف أول ما نكمل 7 خيارات متحقق منها.
     # 2) إذا ما كفّت، نخلي Gemini يستخرج من النتائج دفعات صغيرة
     seen_urls, note = {o["url"] for o in direct}, ""
-    for k in range(0, len(results), CHUNK):
-        if len(verified) >= MAX_OPTIONS:
-            break
-        chunk = results[k:k + CHUNK]
-        prompt = (
+    chunks = [results[k:k + CHUNK] for k in range(0, len(results), CHUNK)]
+
+    def _prompt(chunk):
+        return (
             f"تاريخ اليوم: {today}\n\nطلب الشراء:\n{request_text}\n\n"
             "نتائج البحث (استخدم هذه فقط، ولا تذكر رابط غير موجود فيها):\n"
             + json.dumps(chunk, ensure_ascii=False, indent=0)
         )
+
+    def _ask(chunk):
+        try:
+            return llm(_prompt(chunk), system)
+        except requests.RequestException as exc:
+            return exc
+
+    # ندفع الدفعات للنموذج على موجات متوازية (PARALLEL_CHUNKS في نفس الوقت) بدل ما ننتظر كل وحدة؛
+    # والنتائج تتعالج بنفس الترتيب عشان ترتيب الأولوية بين المصادر ما يتغير.
+    stop = False
+    for w in range(0, len(chunks), PARALLEL_CHUNKS):
+        if stop or len(verified) >= MAX_OPTIONS:
+            break
         if time.time() - t0 > TIME_BUDGET and verified:
             note = "⏱ وقفت البحث الإضافي عشان ما أطوّل عليك."
             break
-        try:
-            raw = llm(prompt, system)
-        except requests.RequestException as exc:
-            print(f"chunk {k // CHUNK} failed: {error_detail(exc)[:120]}", file=sys.stderr, flush=True)
-            if not verified:
-                raise  # ما عندنا شي نعرضه، نخلي إعادة المحاولة العامة تتصرف
-            note = "⚠️ خدمة الذكاء الاصطناعي مزدحمة الحين، فالنتائج أقل من العادة. جرّب \"2 أعد البحث\" بعد شوي."
-            break
-        result = parse_result("<json>" + raw + "</json>")
-        options = result.get("options") if isinstance(result.get("options"), list) else []
-        allowed = {r["url"] for r in chunk}  # نرفض أي رابط ما جا من نتائج البحث (حماية من حقن تعليمات في صفحة ويب)
-        options = [o for o in options if isinstance(o, dict) and o.get("url") in allowed and o["url"] not in seen_urls]
-        seen_urls.update(o["url"] for o in options)
-        print(f"chunk={k // CHUNK} options={len(options)}", flush=True)
-        if options:
-            verified += verify_options(request_text, options, page_text, llm, fetch, page_full)
-        if len(verified) >= MAX_OPTIONS:
-            break
+        wave = chunks[w:w + PARALLEL_CHUNKS]
+        with ThreadPoolExecutor(max_workers=len(wave)) as llm_pool:
+            raws = list(llm_pool.map(_ask, wave))
+        for j, (chunk, raw) in enumerate(zip(wave, raws)):
+            k = (w + j) * CHUNK
+            if isinstance(raw, Exception):
+                print(f"chunk {k // CHUNK} failed: {error_detail(raw)[:120]}", file=sys.stderr, flush=True)
+                if not verified:
+                    raise raw  # ما عندنا شي نعرضه، نخلي إعادة المحاولة العامة تتصرف
+                note = "⚠️ خدمة الذكاء الاصطناعي مزدحمة الحين، فالنتائج أقل من العادة. جرّب \"2 أعد البحث\" بعد شوي."
+                stop = True
+                break
+            result = parse_result("<json>" + raw + "</json>")
+            options = result.get("options") if isinstance(result.get("options"), list) else []
+            allowed = {r["url"] for r in chunk}  # نرفض أي رابط ما جا من نتائج البحث (حماية من حقن تعليمات في صفحة ويب)
+            options = [o for o in options if isinstance(o, dict) and o.get("url") in allowed and o["url"] not in seen_urls]
+            seen_urls.update(o["url"] for o in options)
+            print(f"chunk={k // CHUNK} options={len(options)}", flush=True)
+            if options:
+                verified += verify_options(request_text, options, page_text, llm, fetch, page_full)
+            if len(verified) >= MAX_OPTIONS:
+                stop = True
+                break
 
     result = {"options": verified, "note": note}
     return result
