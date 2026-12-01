@@ -1282,7 +1282,7 @@ def error_detail(exc) -> str:
 
 
 def handle_request(tg: Telegram, text: str, research_fn=research, sources=None) -> list:
-    tg.send(f"استلمت طلبك، جاري البحث في {len(sources or SOURCE_NAMES)} مواقع.")
+    tg.send("جاري البحث")
     try:
         result = research_fn(text, sources=sources)
     except requests.RequestException as exc:
