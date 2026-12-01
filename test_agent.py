@@ -72,8 +72,9 @@ def test_report_sorted_cheapest_first_no_recommendation():
     data = dict(SAMPLE)
     data["options"] = [dict(o, opinion="سعره ممتاز") for o in SAMPLE["options"]]
     rep = agent.format_report("فلتر", data)
-    assert rep.index("1) A") < rep.index("2) B")
-    assert "449 ريال" in rep and "SAVE10" in rep and ") C" not in rep  # بدون سعر ينحذف
+    assert rep.index("1️⃣ A") < rep.index("2️⃣ B")
+    assert "449 ريال" in rep and "SAVE10" in rep and "3️⃣" not in rep  # بدون سعر ينحذف
+    assert "🏆 الأرخص" in rep and "راقب 1" in rep
     assert "💬 سعره ممتاز" in rep
     assert "التوصية" not in rep and "تنبيهات" not in rep and "الخيار الأول" not in rep
 
@@ -772,3 +773,20 @@ def test_chunks_run_in_parallel_waves_and_keep_order(monkeypatch):
     elapsed = _t.time() - t0
     assert len(seen) == 6
     assert elapsed < 1.2  # تسلسلي = 6×0.3=1.8ث على الأقل؛ بالتوازي موجتين ≈ 0.6ث
+
+
+def test_final_review_drops_llm_flagged_and_price_outliers():
+    opts = [{"name": f"p{i}", "platform": "x", "price_sar": pr, "url": f"https://x/{i}"}
+            for i, pr in enumerate([20, 400, 420, 450, 500])]
+    # 20 ريال أقل من 30% من الوسيط: يسقط بالقاعدة الحسابية حتى لو النموذج وافق عليه
+    out = agent.final_review("طلب", opts, llm=lambda p, s="": '{"checks": [{"i": 4, "keep": false, "reason": "تكرار"}]}')
+    assert [o["name"] for o in out] == ["p1", "p2", "p3"]
+
+
+def test_final_review_fails_open_and_never_empties():
+    opts = [{"name": "a", "price_sar": 100}, {"name": "b", "price_sar": 120}]
+    def boom(p, s=""):
+        raise RuntimeError("x")
+    assert agent.final_review("طلب", opts, llm=boom) == opts
+    assert agent.final_review("طلب", opts, llm=lambda p, s="": '{"checks": [{"i": 0, "keep": false}, {"i": 1, "keep": false}]}') == opts
+    assert agent.final_review("طلب", opts[:1], llm=boom) == opts[:1]

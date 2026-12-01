@@ -729,6 +729,7 @@ def research(request_text: str, sources=None, llm=gemini, search=tavily, extract
                 stop = True
                 break
 
+    verified = final_review(request_text, verified, llm)  # الطبقة 3: مراجعة القائمة كاملة قبل العرض
     result = {"options": verified, "note": note}
     return result
 
@@ -981,6 +982,49 @@ def parse_result(text: str) -> dict:
 
 # ---------------------------------------------------------------- التقرير
 
+FINAL_REVIEW_PROMPT = """طلب الشراء: {request}
+
+هذي القائمة النهائية قبل ما نعرضها على محمد (كل خيار عدّى مراجعتين). راجعها كقائمة وحدة، وقارن الخيارات ببعض:
+- keep=false إذا الخيار يبدو غلط مقارنة بالباقي: سعره أقل بكثير من الباقي بشكل مشبوه (ملحق أو قطعة أو موديل أضعف أو تقليد)، أو مواصفاته أو ماركته تخالف الطلب، أو هو نفس منتج خيار ثاني بنفس المتجر (تكرار).
+- لا تحذف خيار بس لأنه غالي أو لأن ما فيه رأي. الحذف للأخطاء الواضحة فقط.
+- reason: كلمات قليلة بالسعودي تشرح السبب إذا keep=false.
+رجّع JSON فقط: {{"checks": [{{"i": 0, "keep": true, "reason": ""}}]}}
+
+الخيارات:
+{items}"""
+
+
+def price_outliers(options: list, ratio: float = 0.3) -> set:
+    """فهارس الخيارات اللي سعرها أقل من نسبة من الوسيط (غالباً ملحق أو منتج غلط)، بشرط وجود 4 خيارات فأكثر."""
+    prices = sorted(o["price_sar"] for o in options if isinstance(o.get("price_sar"), (int, float)))
+    if len(prices) < 4:
+        return set()
+    median = prices[len(prices) // 2]
+    return {i for i, o in enumerate(options)
+            if isinstance(o.get("price_sar"), (int, float)) and o["price_sar"] < median * ratio}
+
+
+def final_review(request_text, options, llm=gemini) -> list:
+    """الطبقة الثالثة: مراجعة القائمة النهائية كاملة قبل العرض. لو فشلت نعرض القائمة كما هي."""
+    if len(options) < 2:
+        return options
+    drop = price_outliers(options)  # قاعدة حسابية ثابتة، ما تعتمد على النموذج
+    items = "\n".join(
+        f"[{i}] {o.get('name', '')} | {o.get('platform', '')} | {o.get('price_sar')} ريال | {o.get('specs', '')}"
+        for i, o in enumerate(options))
+    try:
+        raw = llm(FINAL_REVIEW_PROMPT.format(request=request_text, items=items))
+        data = json.loads(raw) if raw.strip().startswith("{") else parse_result("<json>" + raw + "</json>")
+        for c in data.get("checks", []):
+            if isinstance(c, dict) and c.get("keep") is False and isinstance(c.get("i"), int):
+                drop.add(c["i"])
+    except Exception as exc:
+        print(f"final review failed: {type(exc).__name__}", file=sys.stderr)
+    kept = [o for i, o in enumerate(options) if i not in drop]
+    print(f"final_review in={len(options)} dropped={len(options) - len(kept)}")
+    return kept or options  # ما نرجّع قائمة فاضية بسبب المراجعة لحالها
+
+
 def _price_key(opt):
     p = opt.get("price_sar")
     return p if isinstance(p, (int, float)) else float("inf")
@@ -1001,43 +1045,59 @@ def display_options(result: dict) -> list:
     return out[:MAX_OPTIONS]
 
 
+NUM_EMOJI = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
+DIVIDER = "┈┈┈┈┈┈┈┈┈┈┈┈"
+
+
+def _known(v) -> bool:
+    return bool(v) and str(v).strip() not in ("غير مذكور", "-", "null", "None")
+
+
 def format_report(request_text: str, result: dict) -> str:
-    lines = [f"🔎 {request_text[:150]}", ""]
     options = display_options(result)
+    lines = [f"🔎 {request_text[:150]}"]
     if not options:
-        lines.append("ما لقيت منتجات متوفرة بسعر شراء فوري تطابق طلبك.")
+        lines += ["", "ما لقيت منتجات متوفرة بسعر شراء فوري تطابق طلبك."]
+        if result.get("note"):
+            lines += ["", result["note"]]
         return "\n".join(lines)
 
+    prices = [o["price_sar"] for o in options]
+    n = len(options)
+    summary = "📊 " + ("خيار واحد" if n == 1 else "خيارين" if n == 2 else f"{n} خيارات")
+    if len(options) > 1:
+        summary += f" | من {min(prices):g} إلى {max(prices):g} ريال"
+    lines += [summary, DIVIDER]
+
     for i, o in enumerate(options, 1):
-        price = o.get("price_sar")
-        price_txt = f"{price:g} ريال" if isinstance(price, (int, float)) else "السعر غير مذكور"
-        lines.append(f"{i}) {o.get('name', 'بدون اسم')}")
-        mark = "✅ من الصفحة" if o.get("price_verified") else "⚠️ تأكد من السعر في الرابط"
-        lines.append(f"💰 {price_txt}" + (f" ({o['price_note']})" if o.get("price_note") else "") + f" {mark}")
-        lines.append(
-            f"الضريبة: {o.get('vat', 'غير مذكور')} | الشحن: {o.get('shipping', 'غير مذكور')}"
-            f" | الجمارك: {o.get('import_fees', 'غير مذكور')}"
-        )
-        lines.append(
-            f"🏪 {o.get('platform', '')} - {o.get('seller', 'غير مذكور')} - {o.get('location', '')}"
-            f" | {o.get('condition', '')}"
-        )
+        num = NUM_EMOJI[i - 1] if i <= len(NUM_EMOJI) else f"{i})"
+        lines.append(f"{num} {o.get('name', 'بدون اسم')}")
+        tag = "  🏆 الأرخص" if i == 1 and len(options) > 1 else ""
+        mark = "✅ سعر من الصفحة" if o.get("price_verified") else "⚠️ تأكد من السعر في الرابط"
+        note = f" ({o['price_note']})" if o.get("price_note") else ""
+        lines.append(f"💰 {o['price_sar']:g} ريال{note}{tag}")
+        lines.append(f"    {mark}")
+        shop = " · ".join(x for x in (o.get("platform"), o.get("seller"), o.get("location"), o.get("condition")) if _known(x))
+        if shop:
+            lines.append(f"🏪 {shop}")
+        costs = [f"{label}: {o[key]}" for label, key in (("شحن", "shipping"), ("ضريبة", "vat"), ("جمارك", "import_fees"))
+                 if _known(o.get(key))]
+        lines.append("🚚 " + (" | ".join(costs) if costs else "الشحن والضريبة: غير مذكورة"))
         if o.get("specs"):
-            lines.append(f"المواصفات: {o['specs']}")
+            lines.append(f"📋 {o['specs']}")
         if o.get("coupon"):
             lines.append(f"🎟 كود الخصم: {o['coupon']}")
         if o.get("opinion"):
             lines.append(f"💬 {o['opinion']}")
-        if o.get("url"):
-            lines.append(o["url"])
         if o.get("post"):
-            lines.append(f"المنشور: {o['post']}")
-        lines.append("")
+            lines.append(f"📝 {o['post']}")
+        if o.get("url"):
+            lines.append(f"🔗 {o['url']}")
+        lines.append(DIVIDER)
 
-    if len(options) < MAX_OPTIONS:
-        lines.append(f"لقيت {len(options)} خيارات بس تنطبق عليها الشروط.")
     if result.get("note"):
         lines.append(result["note"])
+    lines.append("📌 للمراقبة: أرسل «راقب» ورقم الخيار، مثل: راقب 1")
     return "\n".join(lines).strip()
 
 
