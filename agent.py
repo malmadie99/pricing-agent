@@ -29,7 +29,7 @@ TG_LIMIT = 3900  # حد تيليجرام 4096 حرف، نخلي هامش
 KSA = timezone(timedelta(hours=3))
 
 HELP_TEXT = (
-    "وكيل التسعير 🔎\n\n"
+    "التسوق ومقارنة الأسعار 🔎\n\n"
     "اكتب اللي تبي تشتريه بأي صيغة، مثال:\n"
     "فلتر جامبو 3 مراحل 20 انش مدخل 1 انش، تحت 500\n\n"
     "أو أرسل رابط منتج أو صورته، وأدور لك عليه بأرخص سعر.\n"
@@ -1848,7 +1848,7 @@ def handle_admin(tg, state, text) -> bool:
         if action == "قبول":
             user_state(state, p["id"], p["name"])
             tg.send(f"✅ تمت إضافة {p['name']}.")
-            tg.tg.send("✅ تم قبولك في وكيل التسعير.\n\n" + HELP_TEXT, chat_id=p["id"])
+            tg.tg.send("✅ تم قبولك في التسوق ومقارنة الأسعار.\n\n" + HELP_TEXT, chat_id=p["id"])
         else:
             tg.send(f"رفضت طلب {p['name']}.")
         return True
@@ -1889,7 +1889,7 @@ def handle_stranger(tg, state, msg) -> bool:
     state["pending"].append({"id": cid, "name": name})
     n = len(state["pending"])
     how = "قبول، أو رفض" if n == 1 else f"قبول {n}، أو رفض {n}"
-    tg.send(f"🔔 {name} يبي يستخدم وكيل التسعير.\nأرسل كلمة: {how}")
+    tg.send(f"🔔 {name} يبي يستخدم التسوق ومقارنة الأسعار.\nأرسل كلمة: {how}")
     tg.send("هلا! أرسلت طلبك لمحمد، وبيوصلك إشعار إذا وافق.", chat_id=cid)
     return False
 
