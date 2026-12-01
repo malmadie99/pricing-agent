@@ -902,7 +902,7 @@ def test_find_offers_caches_and_fails_open():
     def bad(p, s=""):
         raise RuntimeError("x")
     assert agent.find_offers(["أمازون"], llm=bad, search=search) == {}
-    assert "أمازون" not in agent._OFFERS_CACHE  # الفشل ما يتخزن
+    assert not agent._OFFERS_CACHE  # الفشل ما يتخزن
 
 
 def test_report_shows_offers_only_for_shown_platforms():
@@ -912,6 +912,38 @@ def test_report_shows_offers_only_for_shown_platforms():
               "نون": [{"code": "NOON1", "card": "", "discount": "", "conditions": "", "expires": "", "source": ""}]}
     rep = agent.format_report("فلتر", {"options": [o], "offers": offers})
     assert "🎟 أكواد الخصم وعروض البطاقات" in rep and "الكود: SAVE15 - خصم 15%" in rep
-    assert "💳 مدى - خصم 10%" in rep and "ينتهي 2099-12-31" in rep and "تاريخ الانتهاء غير معروف" in rep
+    assert "💳 مدى - خصم 10%" in rep and "ينتهي 2099-12-31" in rep and "غير معروف" not in rep
     assert "NOON1" not in rep and "تأكد من الكود" in rep
     assert "أكواد الخصم" not in agent.format_report("فلتر", {"options": [o]})
+
+
+def test_looks_used_and_condition_fix():
+    assert agent.looks_used("(مُستخدم - جيد جداً)") and agent.looks_used("Refurbished") and agent.looks_used("مستعمل")
+    assert not agent.looks_used("غير مستعمل") and not agent.looks_used("سماعة جديدة")
+    html = '<script type="application/ld+json">{"@type":"Product","name":"X","offers":{"price":"100","priceCurrency":"SAR","itemCondition":"https://schema.org/UsedCondition"}}</script>'
+    assert agent.parse_structured_price(html)["used"] is True
+
+
+def test_other_country_storefronts_filtered():
+    R = agent.FOREIGN_STOREFRONT_RE
+    assert R.search("https://www.extra.com/ar-om/mobiles/p/1") and R.search("https://www.extra.com/en-ae/x")
+    assert not R.search("https://www.extra.com/ar-sa/x") and not R.search("https://www.jarir.com/sa-en/x")
+    assert R.search("https://www.jarir.com/qa-en/x")
+
+
+def test_saudi_source_with_foreign_currency_dropped():
+    def llm(p, s=""):
+        return json.dumps({"ar": "سماعة", "en": "headphones"}) if "عبارتي" in p else '{"checks": []}'
+    search = lambda q, d=None: [{"title": "t", "url": "https://x.sa/a", "content": ""}] if d and "jarir.com" in d else []
+    r = agent.research("سماعة", llm=llm, search=search, extract=lambda u: {},
+                       fetch=lambda u: {"price": 150.0, "currency": "OMR"})
+    assert r["options"] == []
+
+
+def test_two_word_text_asks_confirmation_but_greeting_does_not():
+    assert agent.GREETING_RE.match("السلام عليكم") and not agent.GREETING_RE.match("سماعة سوني")
+    tg = FakeTG([upd(1, "111", "سماعة سوني"), upd(2, "111", "السلام عليكم")])
+    agent.run(tg, research_fn=lambda t, **k: SAMPLE)
+    texts = [m for c, m in tg.sent_to if c == "111"]
+    assert any("أبحث لك عن" in m and "سماعة سوني" in m for m in texts)
+    assert any(m.startswith("هلا 👋") for m in texts)

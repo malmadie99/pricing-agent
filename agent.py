@@ -191,7 +191,8 @@ TAVILY_EXTRACT_URL = "https://api.tavily.com/extract"
 FOREIGN_STOREFRONT_RE = re.compile(
     r"noon\.com/(?!saudi)[a-z]+-(?:ar|en)/|amazon\.(?!sa\b)[a-z.]+/|trendyol\.com/(?!ar/|en/)"
     r"|namshi\.com/(?!sa)[a-z]{2,3}-|6thstreet\.com/(?!sa)[a-z]{2,3}[-/]|mumzworld\.com/(?!sa)[a-z]{2,3}-"
-    r"|homecentre\.com/(?!sa)[a-z]{2,3}/|luluhypermarket\.com/[a-z]+-(?!sa)|ikea\.com/(?!sa)[a-z]{2,3}/",
+    r"|homecentre\.com/(?!sa)[a-z]{2,3}/|luluhypermarket\.com/[a-z]+-(?!sa)|ikea\.com/(?!sa)[a-z]{2,3}/"
+    r"|extra\.com/[a-z]{2}-(?!sa)[a-z]{2}/|jarir\.com/(?!sa)[a-z]{2}-[a-z]{2}/",
     re.I
 )
 # صفحات بحث أو أقسام أو مقارنة أسعار: مو صفحة منتج تقدر تشتري منها مباشرة
@@ -636,7 +637,7 @@ OFFER_PLATFORMS = {
     "مامز ورلد": "Mumzworld", "هوم سنتر": "Home Centre",
 }
 MAX_OFFER_PLATFORMS = int(os.environ.get("MAX_OFFER_PLATFORMS", "4"))
-OFFERS_TTL = 12 * 3600  # نخزّن نتيجة كل منصة 12 ساعة عشان ما نصرف رصيد بحث على نفس المنصة كل مرة
+OFFERS_TTL = 3 * 3600  # نخزّن نتيجة كل منصة 12 ساعة عشان ما نصرف رصيد بحث على نفس المنصة كل مرة
 _OFFERS_CACHE = {}
 CODE_RE = re.compile(r"^[A-Za-z0-9_-]{3,24}$")
 CARD_WORDS = {
@@ -647,10 +648,13 @@ CARD_WORDS = {
 
 OFFERS_PROMPT = """تاريخ اليوم: {today}
 
+المنتج اللي يبحث عنه المستخدم: {request}
+
 من نتائج البحث التالية لكل منصة، استخرج أكواد الخصم الحالية وعروض الخصم الخاصة ببطاقات الدفع (فيزا، مدى، ماستركارد، أبل باي، بطاقة بنك معين...) للمتسوق في السعودية.
 قواعد صارمة:
 - استخدم النص المرفق فقط. ممنوع تختلق كود أو نسبة أو بنك أو تاريخ. إذا ما لقيت شي، رجّع قائمة فاضية.
 - الكود لازم يكون مكتوب حرفياً في النص. عرض البطاقة لازم النص يذكر البطاقة أو البنك صراحة.
+- لا تذكر إلا اللي ينطبق على هذا المنتج أو على كل المتجر. تجاهل أي كود أو عرض مقيّد بفئة ثانية (مثل أدوات مدرسية، أجهزة مطبخ، ألعاب، أزياء) أو بحدث ما يخص المنتج.
 - تجاهل أي عرض انتهى قبل تاريخ اليوم، وأي كود شكله قديم أو للمستخدمين الجدد بس إلا إذا ذُكر ذلك (اكتبه في conditions).
 - لكل عنصر: platform (نفس اسم المنصة المكتوب بالضبط)، code (فاضي إذا عرض بطاقة بدون كود)، discount (مثل: خصم 10%)، card (نوع البطاقة أو البنك، فاضي إذا الكود لأي بطاقة)، conditions (حد أدنى أو شروط، قصير)، expires (YYYY-MM-DD أو فاضي)، source (رابط من النتائج).
 رجّع JSON فقط: {{"offers": [{{"platform": "", "code": "", "discount": "", "card": "", "conditions": "", "expires": "", "source": ""}}]}}
@@ -703,14 +707,14 @@ def validate_offers(raw_offers, texts: dict, today: str) -> dict:
     return out
 
 
-def find_offers(platforms, llm=gemini, search=tavily, today=None, now=None) -> dict:
+def find_offers(platforms, llm=gemini, search=tavily, today=None, now=None, request="") -> dict:
     """يبحث عن أكواد خصم وعروض بطاقات لكل منصة (بحث واحد للمنصة، وتخزين 12 ساعة). يرجّع {المنصة: [عروض]}."""
     today = today or datetime.now(KSA).strftime("%Y-%m-%d")
     now = now or time.time()
     plats = [p for p in dict.fromkeys(platforms) if p in OFFER_PLATFORMS][:MAX_OFFER_PLATFORMS]
     result, todo = {}, []
     for p in plats:
-        hit = _OFFERS_CACHE.get(p)
+        hit = _OFFERS_CACHE.get((p, (request or "")[:60]))
         if hit and now - hit[0] < OFFERS_TTL:
             if hit[1]:
                 result[p] = hit[1]
@@ -734,21 +738,21 @@ def find_offers(platforms, llm=gemini, search=tavily, today=None, now=None) -> d
     for p, hits in found:
         hits = [h for h in hits if h.get("url")][:6]
         if not hits:
-            _OFFERS_CACHE[p] = (now, [])
+            _OFFERS_CACHE[(p, (request or "")[:60])] = (now, [])
             continue
         body = "\n".join(f"- {h.get('title', '')} | {(h.get('content') or '')[:600]} | {h['url']}" for h in hits)
         texts[p] = {"text": body, "urls": {h["url"] for h in hits}}
         blocks.append(f"### {p}\n{body}")
     if blocks:
         try:
-            raw = llm(OFFERS_PROMPT.format(today=today, blocks="\n\n".join(blocks)))
+            raw = llm(OFFERS_PROMPT.format(today=today, request=(request or "غير محدد")[:200], blocks="\n\n".join(blocks)))
             data = json.loads(raw) if raw.strip().startswith("{") else parse_result("<json>" + raw + "</json>")
             valid = validate_offers(data.get("offers", []), texts, today)
         except Exception as exc:
             print(f"offers extract failed: {type(exc).__name__}", file=sys.stderr)
             return result  # ما نخزّن الفشل، نجرب مرة ثانية بالبحث الجاي
         for p in texts:
-            _OFFERS_CACHE[p] = (now, valid.get(p, []))
+            _OFFERS_CACHE[(p, (request or "")[:60])] = (now, valid.get(p, []))
             if valid.get(p):
                 result[p] = valid[p]
     print(f"offers platforms={len(plats)} with_offers={len(result)}", flush=True)
@@ -844,6 +848,8 @@ def research(request_text: str, sources=None, llm=gemini, search=tavily, extract
         if price is None or sd.get("available") is False:
             continue
         saudi = r.get("source") in SAUDI_SOURCES or ".sa/" in r["url"] or r["url"].rstrip("/").endswith(".sa")
+        if saudi and sd.get("currency") not in (None, "", "SAR"):
+            continue  # مصدر سعودي بس السعر بعملة ثانية (مثل OMR) = غالباً نسخة دولة أخرى من المتجر
         direct.append({
             "name": (sd.get("name") or r.get("title") or "")[:120],
             "price_sar": price, "url": r["url"], "platform": r.get("source", ""),
@@ -851,6 +857,8 @@ def research(request_text: str, sources=None, llm=gemini, search=tavily, extract
             "location": "السعودية" if saudi else "خارج السعودية", "condition": "جديد",
             "vat": "غير مذكور", "shipping": "غير مذكور", "import_fees": "لا يوجد" if saudi else "محتمل",
         })
+        if sd.get("used") or looks_used(direct[-1]["name"]):
+            direct[-1]["condition"] = "مستعمل"
     print(f"direct={len(direct)}", flush=True)
     verified = verify_options(request_text, direct, page_text, llm, cfetch, page_full) if direct else []
 
@@ -920,7 +928,7 @@ def research(request_text: str, sources=None, llm=gemini, search=tavily, extract
     verified = final_review(request_text, verified, llm)  # الطبقة 3: مراجعة القائمة كاملة قبل العرض
     result = {"options": verified, "note": note}
     try:  # أكواد وعروض بطاقات المنصات اللي طلعت عندنا (اختياري: لو فشل نكمل بدونه)
-        result["offers"] = find_offers([o.get("platform") for o in verified], llm, search)
+        result["offers"] = find_offers([o.get("platform") for o in verified], llm, search, request=request_text)
     except Exception as exc:
         print(f"offers failed: {type(exc).__name__}", file=sys.stderr)
     return result
@@ -1006,6 +1014,9 @@ def parse_structured_price(html: str) -> dict:
             avail = str(offers.get("availability", "")).lower()
             if avail:
                 out["available"] = "instock" in avail or "limitedavailability" in avail or "preorder" in avail
+            cond = str(offers.get("itemCondition", "")).lower()
+            if any(w in cond for w in ("used", "refurb", "damaged")):
+                out["used"] = True
             return out
     m = re.search(r'(?:product:price:amount|og:price:amount|itemprop=["\']price["\'])[^>]*content=["\']([\d.,]+)', html, re.I) \
         or re.search(r'content=["\']([\d.,]+)["\'][^>]*(?:product:price:amount|og:price:amount)', html, re.I)
@@ -1013,6 +1024,13 @@ def parse_structured_price(html: str) -> dict:
         cur = re.search(r'(?:product:price:currency|og:price:currency|itemprop=["\']priceCurrency["\'])[^>]*content=["\']([A-Za-z]{3})', html, re.I)
         out = {"price": _num(m.group(1)), "currency": (cur.group(1) if cur else "").upper(), "available": None, "name": ""}
     return out
+
+
+USED_RE = re.compile(r"(?<!غير )(?<!غير\s)(?:مستعمل|مُستخدم|مستخدم|مجدد|مجدّد|مرمّم|used|refurbished|renewed|pre-?owned|open box)", re.I)
+
+
+def looks_used(*texts) -> bool:
+    return any(t and USED_RE.search(str(t)) for t in texts)
 
 
 MAX_PAGE_BYTES = 2_000_000
@@ -1127,6 +1145,8 @@ def verify_options(request_text, options, page_text, llm=gemini, fetch=None, pag
                 o["price_verified"] = True
                 # ملاحظة النموذج عن السعر ما تعود صحيحة بعد ما أخذنا السعر الرسمي من الصفحة
                 o["price_note"] = f"تقريبي من {sd['price']:g} {cur}" if cur != "SAR" else ""
+        if looks_used(o.get("price_note"), o.get("name"), o.get("specs")):
+            o["condition"] = "مستعمل"  # النموذج أحياناً يكتب «مستعمل» في الملاحظة ويترك الحالة «جديد»
         checked.append(o)
 
     # 3) مراجعة ثانية: الجهاز كامل ويطابق المواصفات؟
@@ -1143,8 +1163,8 @@ def verify_options(request_text, options, page_text, llm=gemini, fetch=None, pag
                 for i, o in enumerate(checked):
                     if not o.get("opinion") and isinstance(verdict.get(i, {}).get("opinion"), str):
                         o["opinion"] = verdict[i]["opinion"].strip()
-                    if verdict.get(i, {}).get("condition") in ("جديد", "مستعمل"):
-                        o["condition"] = verdict[i]["condition"]
+                    if verdict.get(i, {}).get("condition") in ("جديد", "مستعمل") and o.get("condition") != "مستعمل":
+                        o["condition"] = verdict[i]["condition"]  # ما نرجّع «جديد» لمنتج اكتشفنا إنه مستعمل
                 checked = [o for i, o in enumerate(checked)
                            if verdict.get(i, {}).get("complete") and verdict.get(i, {}).get("matches")
                            and verdict.get(i, {}).get("genuine", True) is not False]
@@ -1283,7 +1303,8 @@ def format_report(request_text: str, result: dict) -> str:
         note = f" ({pn})" if pn else ""
         lines.append(f"💰 السعر: {o['price_sar']:g} ريال{note}{tag}")
         lines.append(f"    {mark}")
-        shop = " · ".join(x for x in (o.get("platform"), o.get("seller"), o.get("location"), o.get("condition")) if _known(x))
+        parts = [o.get("platform"), o.get("seller"), o.get("location"), o.get("condition")]
+        shop = " · ".join(x for i, x in enumerate(parts) if _known(x) and x not in parts[:i])
         if shop:
             lines.append(f"🏪 {shop}")
         # كل بند في سطر مستقل بترتيب ثابت: السعر ثم الضريبة ثم الشحن ثم الجمارك
@@ -1319,9 +1340,10 @@ def format_report(request_text: str, result: dict) -> str:
                 if x["discount"]:
                     row += f" - {x['discount']}"
                 lines.append(row)
-                extra = " | ".join(t for t in (x["conditions"], f"ينتهي {x['expires']}" if x["expires"] else "تاريخ الانتهاء غير معروف") if t)
-                lines.append(f"   ↳ {extra}")
-        lines.append("⚠️ العروض من مواقع البحث وتتغير بسرعة؛ تأكد من الكود والشروط عند الدفع.")
+                extra = " | ".join(t for t in (x["conditions"], f"ينتهي {x['expires']}" if x["expires"] else "") if t)
+                if extra:
+                    lines.append(f"   ↳ {extra}")
+        lines.append("⚠️ العروض من مواقع البحث وتتغير بسرعة؛ تأكد من الكود والشروط وتاريخ الانتهاء عند الدفع.")
         lines.append(DIVIDER)
     if result.get("note"):
         lines.append(result["note"])
@@ -1507,6 +1529,7 @@ SOURCE_NAMES = [name for name, _, _ in SOURCES] + [f"قناة {c}" for c in CHAN
 SESSION_IDLE = timedelta(minutes=int(os.environ.get("SESSION_IDLE_MIN", "10")))
 SESSION_MAX = timedelta(minutes=int(os.environ.get("SESSION_MAX_MIN", "15")))
 URL_RE = re.compile(r"https?://\S+")
+GREETING_RE = re.compile(r"^(?:السلام عليكم|سلام عليكم|هلا والله|مرحبا بك|صباح الخير|مساء الخير|شكرا لك|جزاك الله|يعطيك العافية|الله يعافيك|مع السلامة)", re.I)
 AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
 
 MENU = (
@@ -1750,7 +1773,7 @@ def handle_message(tg, state, msg: dict, research_fn=research, fetch=None, llm=g
     if mode == "new":
         do_search(tg, state, text, research_fn)
         return True
-    if len(text.split()) >= 3:  # يشبه طلب شراء: نأكد قبل ما نصرف من حصة البحث
+    if len(text.split()) >= 3 or (len(text.split()) == 2 and not GREETING_RE.match(text)):  # يشبه طلب شراء: نأكد قبل ما نصرف من حصة البحث
         state["mode"], state["confirm_text"] = "confirm", text
         tg.send(f"أبحث لك عن:\n{text}\n\n1 نعم ابحث\n0 لا، القائمة")
         return False
