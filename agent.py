@@ -707,8 +707,10 @@ def validate_offers(raw_offers, texts: dict, today: str) -> dict:
     return out
 
 
-def find_offers(platforms, llm=gemini, search=tavily, today=None, now=None, request="") -> dict:
+def find_offers(platforms, llm=gemini, search=tavily, today=None, now=None, request="", info=None) -> dict:
     """يبحث عن أكواد خصم وعروض بطاقات لكل منصة (بحث واحد للمنصة، وتخزين 12 ساعة). يرجّع {المنصة: [عروض]}."""
+    info = info if info is not None else {}
+    info["status"] = "empty"
     today = today or datetime.now(KSA).strftime("%Y-%m-%d")
     now = now or time.time()
     plats = [p for p in dict.fromkeys(platforms) if p in OFFER_PLATFORMS][:MAX_OFFER_PLATFORMS]
@@ -721,6 +723,7 @@ def find_offers(platforms, llm=gemini, search=tavily, today=None, now=None, requ
         else:
             todo.append(p)
     if not todo:
+        info["status"] = "ok" if result else "empty"
         return result
 
     def _search(p):
@@ -750,11 +753,13 @@ def find_offers(platforms, llm=gemini, search=tavily, today=None, now=None, requ
             valid = validate_offers(data.get("offers", []), texts, today)
         except Exception as exc:
             print(f"offers extract failed: {type(exc).__name__}", file=sys.stderr)
+            info["status"] = "error"
             return result  # ما نخزّن الفشل، نجرب مرة ثانية بالبحث الجاي
         for p in texts:
             _OFFERS_CACHE[(p, (request or "")[:60])] = (now, valid.get(p, []))
             if valid.get(p):
                 result[p] = valid[p]
+    info["status"] = "ok" if result else "empty"
     print(f"offers platforms={len(plats)} with_offers={len(result)}", flush=True)
     return result
 
@@ -928,9 +933,12 @@ def research(request_text: str, sources=None, llm=gemini, search=tavily, extract
     verified = final_review(request_text, verified, llm)  # الطبقة 3: مراجعة القائمة كاملة قبل العرض
     result = {"options": verified, "note": note}
     try:  # أكواد وعروض بطاقات المنصات اللي طلعت عندنا (اختياري: لو فشل نكمل بدونه)
-        result["offers"] = find_offers([o.get("platform") for o in verified], llm, search, request=request_text)
+        info = {}
+        result["offers"] = find_offers([o.get("platform") for o in verified], llm, search, request=request_text, info=info)
+        result["offers_status"] = info.get("status")
     except Exception as exc:
         print(f"offers failed: {type(exc).__name__}", file=sys.stderr)
+        result["offers_status"] = "error"
     return result
 
 
@@ -1345,6 +1353,10 @@ def format_report(request_text: str, result: dict) -> str:
                     lines.append(f"   ↳ {extra}")
         lines.append("⚠️ العروض من مواقع البحث وتتغير بسرعة؛ تأكد من الكود والشروط وتاريخ الانتهاء عند الدفع.")
         lines.append(DIVIDER)
+    elif result.get("offers_status") == "empty":
+        lines += ["🎟 ما لقيت أكواد أو عروض بطاقات حالية تنطبق على هالمنتج.", DIVIDER]
+    elif result.get("offers_status") == "error":
+        lines += ["🎟 تعذر البحث عن الأكواد الحين (ضغط على الخدمة). أعد البحث بعد شوي.", DIVIDER]
     if result.get("note"):
         lines.append(result["note"])
     lines.append("📌 للمراقبة: أرسل «راقب» ورقم الخيار، مثل: راقب 1")

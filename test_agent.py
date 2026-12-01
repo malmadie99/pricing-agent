@@ -947,3 +947,16 @@ def test_two_word_text_asks_confirmation_but_greeting_does_not():
     texts = [m for c, m in tg.sent_to if c == "111"]
     assert any("أبحث لك عن" in m and "سماعة سوني" in m for m in texts)
     assert any(m.startswith("هلا 👋") for m in texts)
+
+
+def test_offers_status_reported_in_report():
+    o = {"name": "A", "price_sar": 100, "platform": "أمازون", "url": "https://amazon.sa/a"}
+    assert "ما لقيت أكواد" in agent.format_report("فلتر", {"options": [o], "offers": {}, "offers_status": "empty"})
+    assert "تعذر البحث عن الأكواد" in agent.format_report("فلتر", {"options": [o], "offers": {}, "offers_status": "error"})
+    assert "أكواد" not in agent.format_report("فلتر", {"options": [o]})
+    info = {}
+    agent.find_offers(["أمازون"], llm=lambda p, s="": (_ for _ in ()).throw(RuntimeError("x")), search=OFFER_SEARCH, info=info)
+    assert info["status"] == "error"
+    info = {}
+    agent.find_offers(["نون"], llm=lambda p, s="": '{"offers": []}', search=OFFER_SEARCH, info=info)
+    assert info["status"] == "empty"
