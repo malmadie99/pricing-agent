@@ -822,3 +822,40 @@ def test_plan_respects_cap_and_enabled(monkeypatch):
     assert len(agent.plan_queries("x", terms=t)) == 10
     only = agent.plan_queries("x", enabled=["نون"], terms={"ar": "a", "en": "b"})
     assert {n for n, _, _ in only} == {"نون"}
+
+
+def test_has_budget_detection():
+    for t in ["فلتر مياه ٣ مراحل", "سماعة سوني WH-1000XM5", "مكيف سبليت 18 ألف btu", "جوال ايفون 15 برو 256"]:
+        assert not agent.has_budget(t), t
+    for t in ["فلتر ميزانيتي 700", "جوال بحدود 2000", "لابتوب أقل من ٣٠٠٠", "سماعة 500 ريال", "كرسي تحت 400"]:
+        assert agent.has_budget(t), t
+
+
+def test_report_hides_over_budget_note_when_no_budget_and_lines_are_separate():
+    o = {"name": "A", "price_sar": 500, "price_note": "فوق الميزانية", "vat": "شامل", "shipping": "مجاني",
+         "import_fees": "لا يوجد", "platform": "نون", "url": "https://noon.com/a"}
+    rep = agent.format_report("فلتر مياه", {"options": [o]})
+    assert "ميزانية" not in rep
+    lines = rep.split("\n")
+    assert "💰 السعر: 500 ريال" in lines[3] or any(l.startswith("💰 السعر: 500 ريال") for l in lines)
+    i = next(i for i, l in enumerate(lines) if l.startswith("💰"))
+    assert any(l.startswith("🧾 الضريبة: شامل") for l in lines[i:i + 4])
+    assert any(l.startswith("🚚 الشحن: مجاني") for l in lines[i:i + 5])
+    # لو حدد ميزانية، الملاحظة تبقى
+    assert "فوق الميزانية" in agent.format_report("فلتر بحدود 300", {"options": [o]})
+
+
+def test_code_updated_compares_loaded_file_hash(monkeypatch):
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    assert agent.code_updated() is False
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    import subprocess
+    class R:
+        def __init__(self, out="", rc=0): self.stdout, self.returncode = out, rc
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **k: R(agent._LOADED_SHA) if "rev-parse" in cmd else R())
+    assert agent.code_updated() is False  # نفس النسخة
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **k: R("a" * 40) if "rev-parse" in cmd else R())
+    assert agent.code_updated() is True   # نسخة جديدة على main
+    def boom(cmd, **k): raise OSError("x")
+    monkeypatch.setattr(subprocess, "run", boom)
+    assert agent.code_updated() is False

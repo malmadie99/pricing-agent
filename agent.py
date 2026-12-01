@@ -45,7 +45,7 @@ SYSTEM_PROMPT = """أنت وكيل تسعير لمحمد، ساكن في الخ�
 - خذ السعر من page إذا موجود، وإلا من content. ممنوع تختلق سعر أو رابط، وممنوع الأسعار التقديرية: إذا الرقم مو مكتوب في النتيجة لا تحط المنتج.
 - لا تكرر نفس الرابط.
 
-حاول توصل MAX_OPTIONS خيار. قدّم المطابقة للميزانية، وإذا ما كفت كمّل بأقرب خيارات فوقها واكتب في price_note "فوق الميزانية".
+حاول توصل MAX_OPTIONS خيار. الميزانية ما تنذكر إلا إذا المستخدم كتب رقم ميزانية صريح في طلبه؛ ساعتها قدّم المطابق لها، وإذا ما كفت كمّل بأقرب خيارات فوقها واكتب في price_note "فوق الميزانية". إذا ما كتب ميزانية: ممنوع تذكر كلمة ميزانية أو تفترض سقف، وكل الخيارات المطابقة تنعرض.
 نوّع بين المنصات قدر الإمكان، والأولوية للمتاجر السعودية ثم الخارج.
 
 لكل خيار:
@@ -1104,6 +1104,16 @@ def display_options(result: dict) -> list:
     return out[:MAX_OPTIONS]
 
 
+BUDGET_RE = re.compile(
+    r"ميزاني|(?:حدود|بحدود|اقل من|أقل من|تحت|لين|الى|إلى|max|under)\s*[\d٠-٩]|[\d٠-٩][\d٠-٩,.]*\s*(?:ألف\s*|الف\s*)?(?:ريال|ر\.?\s?س|sar|sr)\b",
+    re.I)
+
+
+def has_budget(request_text: str) -> bool:
+    """هل ذكر المستخدم ميزانية في طلبه؟ (عشان ما نعرض «فوق الميزانية» وهو ما حدد وحدة)."""
+    return bool(BUDGET_RE.search((request_text or "").translate(AR_DIGITS)))
+
+
 NUM_EMOJI = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
 DIVIDER = "┈┈┈┈┈┈┈┈┈┈┈┈"
 
@@ -1121,6 +1131,7 @@ def format_report(request_text: str, result: dict) -> str:
             lines += ["", result["note"]]
         return "\n".join(lines)
 
+    budget = has_budget(request_text)
     prices = [o["price_sar"] for o in options]
     n = len(options)
     summary = "📊 " + ("خيار واحد" if n == 1 else "خيارين" if n == 2 else f"{n} خيارات")
@@ -1133,15 +1144,20 @@ def format_report(request_text: str, result: dict) -> str:
         lines.append(f"{num} {o.get('name', 'بدون اسم')}")
         tag = "  🏆 الأرخص" if i == 1 and len(options) > 1 else ""
         mark = "✅ سعر من الصفحة" if o.get("price_verified") else "⚠️ تأكد من السعر في الرابط"
-        note = f" ({o['price_note']})" if o.get("price_note") else ""
-        lines.append(f"💰 {o['price_sar']:g} ريال{note}{tag}")
+        pn = o.get("price_note") or ""
+        if "ميزاني" in pn and not budget:
+            pn = ""  # المستخدم ما حدد ميزانية، فملاحظة «فوق الميزانية» من النموذج غلط
+        note = f" ({pn})" if pn else ""
+        lines.append(f"💰 السعر: {o['price_sar']:g} ريال{note}{tag}")
         lines.append(f"    {mark}")
         shop = " · ".join(x for x in (o.get("platform"), o.get("seller"), o.get("location"), o.get("condition")) if _known(x))
         if shop:
             lines.append(f"🏪 {shop}")
-        costs = [f"{label}: {o[key]}" for label, key in (("شحن", "shipping"), ("ضريبة", "vat"), ("جمارك", "import_fees"))
-                 if _known(o.get(key))]
-        lines.append("🚚 " + (" | ".join(costs) if costs else "الشحن والضريبة: غير مذكورة"))
+        # كل بند في سطر مستقل بترتيب ثابت: السعر ثم الضريبة ثم الشحن ثم الجمارك
+        lines.append(f"🧾 الضريبة: {o['vat'] if _known(o.get('vat')) else 'غير مذكورة'}")
+        lines.append(f"🚚 الشحن: {o['shipping'] if _known(o.get('shipping')) else 'غير مذكور'}")
+        if _known(o.get("import_fees")):
+            lines.append(f"🛃 الجمارك: {o['import_fees']}")
         if o.get("specs"):
             lines.append(f"📋 {o['specs']}")
         if o.get("coupon"):
@@ -1736,6 +1752,33 @@ def run_watch_checks(tg, state, fetch=None):
     save_state(state)
 
 
+def _blob_sha(path: str) -> str:
+    import hashlib
+    try:
+        data = open(path, "rb").read()
+    except OSError:
+        return ""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+_LOADED_SHA = _blob_sha(__file__)  # نسخة agent.py اللي حمّلتها هالتشغيلة (commit_state يسوي pull فما نعتمد على HEAD)
+
+
+def code_updated() -> bool:
+    """هل agent.py على main غير النسخة اللي حمّلتها هالتشغيلة؟"""
+    if not os.environ.get("GITHUB_ACTIONS") or not _LOADED_SHA:
+        return False
+    import subprocess
+    try:
+        subprocess.run(["git", "fetch", "-q", "origin", "main"], check=True, capture_output=True, timeout=60)
+        out = subprocess.run(["git", "rev-parse", "origin/main:agent.py"], capture_output=True, text=True, timeout=30)
+        remote = out.stdout.strip()
+        return out.returncode == 0 and len(remote) == 40 and remote != _LOADED_SHA
+    except Exception as exc:
+        print(f"code check failed: {type(exc).__name__}", file=sys.stderr)
+        return False
+
+
 def commit_state():
     """يحفظ الحالة المشفرة في المستودع أثناء التشغيل الطويل (عشان ما تضيع لو انقطعت التشغيلة)."""
     if not os.environ.get("GITHUB_ACTIONS"):
@@ -1770,7 +1813,7 @@ def run(tg: Telegram, research_fn=research, state=None, fetch=None, llm=gemini, 
     start, last_activity, handled, first = clock(), None, 0, True
     # وضع التشغيل الدائم: يبقى يستقبل لين يخلص وقت التشغيلة، وبعدها الـ workflow يشغّل اللي بعدها
     forever = timedelta(minutes=int(os.environ.get("LOOP_MINUTES", "0")))
-    last_watch_check = last_commit = start
+    last_watch_check = last_commit = last_code_check = start
     if not forever and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" \
             and os.environ.get("KEEP_OPEN", "1") == "1":
         last_activity = start  # التشغيل اليدوي يفتح جلسة استماع حتى لو ما فيه رسائل
@@ -1815,6 +1858,12 @@ def run(tg: Telegram, research_fn=research, state=None, fetch=None, llm=gemini, 
             if now - last_commit > timedelta(minutes=20):
                 last_commit = now
                 commit_state()
+            if now - last_code_check > timedelta(minutes=5):
+                last_code_check = now
+                if last_activity is None or now - last_activity > timedelta(minutes=2):
+                    if code_updated():
+                        print("code updated on main: restarting to load it", flush=True)
+                        break  # الـ workflow يشغّل التشغيلة اللي بعدها بالكود الجديد
             if now - start > forever:
                 break
             continue
