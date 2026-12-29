@@ -40,7 +40,7 @@ HELP_TEXT = (
     f"الإصدار {VERSION}"
 )
 
-SYSTEM_PROMPT = """أنت وكيل تسعير لمحمد، ساكن في الخبر بالمنطقة الشرقية في السعودية.
+SYSTEM_PROMPT = """أنت وكيل تسعير لمستخدم في السعودية.
 مهمتك: من نتائج البحث المرفقة فقط، اجمع كل صفحات المنتجات المرشحة (لين MAX_OPTIONS). فيه مرحلة تحقق بعدك تراجع السعر والتوفر والمطابقة، فلا تكون متشدد زيادة:
 - أي نتيجة تبدو صفحة منتج للجهاز المطلوب وفيها سعر (في page أو content) ضيفها.
 - استبعد بس: المنتجات المستعملة والمجددة (نبي الجديد فقط)، والمقالات والأدلة وصفحات الأقسام، والمزادات، واللي مكتوب صراحة إنه نافد، وقطع الغيار والمستهلكات لحالها (إلا إذا طلبها المستخدم).
@@ -1210,7 +1210,7 @@ def parse_result(text: str) -> dict:
 
 FINAL_REVIEW_PROMPT = """طلب الشراء: {request}
 
-هذي القائمة النهائية قبل ما نعرضها على محمد (كل خيار عدّى مراجعتين). راجعها كقائمة وحدة، وقارن الخيارات ببعض:
+هذي القائمة النهائية قبل ما نعرضها على المستخدم (كل خيار عدّى مراجعتين). راجعها كقائمة وحدة، وقارن الخيارات ببعض:
 - keep=false إذا الخيار يبدو غلط مقارنة بالباقي: سعره أقل بكثير من الباقي بشكل مشبوه (ملحق أو قطعة أو موديل أضعف أو تقليد)، أو مواصفاته أو ماركته تخالف الطلب، أو هو نفس منتج خيار ثاني بنفس المتجر (تكرار).
 - لا تحذف خيار بس لأنه غالي أو لأن ما فيه رأي. الحذف للأخطاء الواضحة فقط.
 - reason: كلمات قليلة بالسعودي تشرح السبب إذا keep=false.
@@ -1455,7 +1455,7 @@ def normalize_state(state: dict, admin: str = None) -> dict:
     legacy = {k: state.pop(k) for k in ("last_report", "watches", "mode", "last_request", "sources") if k in state}
     if legacy:
         admin = admin or os.environ.get("TELEGRAM_CHAT_ID", "admin")
-        state["users"].setdefault(admin, {"name": "محمد"}).update(legacy)
+        state["users"].setdefault(admin, {"name": "المدير"}).update(legacy)
     return state
 
 
@@ -1814,7 +1814,7 @@ MONTHLY_SEARCHES = int(os.environ.get("MONTHLY_SEARCHES", "32"))   # حصة Tavi
 USER_MONTHLY_SEARCHES = int(os.environ.get("USER_MONTHLY_SEARCHES", "5"))  # لكل عضو غير المدير
 OPEN_ACCESS = os.environ.get("OPEN_ACCESS", "1") == "1"          # أي أحد يفتح البوت يقدر يبحث بدون موافقة
 OPEN_MAX_USERS = int(os.environ.get("OPEN_MAX_USERS", "300"))    # سقف الأعضاء عشان ما يتضخم ملف الحالة
-ADMIN_RESERVE = int(os.environ.get("ADMIN_RESERVE", "12"))       # بحوث محجوزة لمحمد ما يستهلكها الغرباء
+ADMIN_RESERVE = int(os.environ.get("ADMIN_RESERVE", "12"))       # بحوث محجوزة للمدير ما يستهلكها الغرباء
 ADMIN_RE = re.compile(r"^(قبول|اقبل|موافق|رفض|ارفض|احذف عضو|حذف عضو)\s*(\d*)$")
 
 
@@ -1932,7 +1932,7 @@ def handle_stranger(tg, state, msg) -> bool:
         tg.send("هلا! 👋 تقدر تبحث مباشرة.\n\n" + HELP_TEXT, chat_id=cid)
         return True
     if any(p["id"] == cid for p in state["pending"]):
-        tg.send("طلبك وصل لمحمد وينتظر موافقته.", chat_id=cid)
+        tg.send("طلبك وصل للمدير وينتظر موافقته.", chat_id=cid)
         return False
     if len(state["pending"]) >= MAX_PENDING:
         return False  # طلبات انضمام كثيرة معلقة: نتجاهل الجديد بصمت بدل إغراق المدير بإشعارات
@@ -1940,7 +1940,7 @@ def handle_stranger(tg, state, msg) -> bool:
     n = len(state["pending"])
     how = "قبول، أو رفض" if n == 1 else f"قبول {n}، أو رفض {n}"
     tg.send(f"🔔 {name} يبي يستخدم التسوق ومقارنة الأسعار.\nأرسل كلمة: {how}")
-    tg.send("هلا! أرسلت طلبك لمحمد، وبيوصلك إشعار إذا وافق.", chat_id=cid)
+    tg.send("هلا! أرسلت طلبك للمدير، وبيوصلك إشعار إذا وافق.", chat_id=cid)
     return False
 
 

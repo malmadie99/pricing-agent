@@ -452,7 +452,7 @@ def test_accept_without_number_asks_when_many():
 
 
 def test_state_is_encrypted_and_migrates(tmp_path):
-    legacy = {"users": {"111": {"name": "محمد", "watches": [{"name": "سري"}]}}, "pending": [], "usage": {}}
+    legacy = {"users": {"111": {"name": "المدير", "watches": [{"name": "سري"}]}}, "pending": [], "usage": {}}
     with open(agent.LEGACY_STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(legacy, f, ensure_ascii=False)
     st = agent.load_state()
@@ -462,7 +462,7 @@ def test_state_is_encrypted_and_migrates(tmp_path):
     assert "سري".encode() not in raw and b"111" not in raw  # مشفر
     import os
     assert not os.path.exists(agent.LEGACY_STATE_FILE)
-    assert agent.load_state()["users"]["111"]["name"] == "محمد"
+    assert agent.load_state()["users"]["111"]["name"] == "المدير"
 
 
 def test_wrong_key_starts_fresh(monkeypatch):
