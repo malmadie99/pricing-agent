@@ -38,8 +38,9 @@ class FakeTG:
     def ack(self, uid):
         self.acked.append(uid)
 
-    def send(self, text, chat_id=None):
+    def send(self, text, chat_id=None, buttons=None):
         self.sent.append(text)
+        self.buttons = buttons
         self.sent_to.append((str(chat_id or self.chat_id), text))
 
 
@@ -691,7 +692,7 @@ def test_pending_requests_are_capped():
     sent = []
     class T:
         chat_id = "111"
-        def send(self, text, chat_id=None): sent.append(text)
+        def send(self, text, chat_id=None, buttons=None): sent.append(text)
     agent.handle_stranger(T(), st, {"chat": {"id": 999}, "from": {"first_name": "z"}})
     assert len(st["pending"]) == agent.MAX_PENDING and sent == []
     st["pending"].clear()
@@ -729,7 +730,7 @@ def test_open_access_auto_joins_and_protects_admin_quota(monkeypatch):
     sent = []
     class T:
         chat_id = "111"
-        def send(self, text, chat_id=None): sent.append((chat_id, text))
+        def send(self, text, chat_id=None, buttons=None): sent.append((chat_id, text))
     assert agent.handle_stranger(T(), st, {"chat": {"id": 222}, "from": {"first_name": "س"}}) is True
     assert "222" in st["users"] and st["pending"] == [] and sent[0][0] == "222"
     # البوتات تنتجاهل
@@ -970,3 +971,288 @@ def test_used_items_excluded_new_only():
     assert [o["name"] for o in shown] == ["N"]
     rep = agent.format_report("سماعة سوني", {"options": [used, used2, new]})
     assert "U" not in rep.split("\n")[3] and "مستعمل" not in rep and "🏆" not in rep  # خيار واحد بدون شارة
+
+
+# ---------------------------------------------------------------- الإصدار 2.1: ست مزايا
+
+class BtnTG(FakeTG):
+    """يسجل الأزرار مع كل رسالة، والتنبيهات الصغيرة."""
+    def __init__(self, updates=(), chat_id="111"):
+        super().__init__(list(updates), chat_id)
+        self.log, self.answers = [], []
+
+    def send(self, text, chat_id=None, buttons=None):
+        super().send(text, chat_id)
+        self.log.append((text, buttons or []))
+
+    def answer(self, cid, text=""):
+        self.answers.append((cid, text))
+
+    def data(self, label):
+        """بيانات آخر زر ظهر بهذا الاسم."""
+        for _, rows in reversed(self.log):
+            for row in rows:
+                for lab, d in row:
+                    if label in lab:
+                        return d
+        raise AssertionError(f"no button {label}")
+
+
+REPORT = {"options": [
+    {"name": "قهوة 250 جم", "price_sar": 50, "url": "https://a.sa/1"},
+    {"name": "قهوة 1 كجم", "price_sar": 120, "url": "https://b.sa/2"},
+    {"name": "قهوة 500 جم", "price_sar": 80, "url": "https://c.sa/3"}], "category": "grocery"}
+
+
+def _btn_chat(prices=None):
+    prices = prices if prices is not None else {"https://a.sa/1": 50, "https://b.sa/2": 120, "https://c.sa/3": 80}
+    tg, st, calls = BtnTG(), {"last_report": [], "watches": []}, []
+    research = lambda t, **k: calls.append(t) or REPORT
+    fetch = lambda u: {"price": float(prices[u]), "currency": "SAR", "available": True} if prices.get(u) else {}
+
+    def say(text):
+        return agent.handle_message(tg, st, {"text": text}, research, fetch)
+
+    def press(data):
+        return agent.handle_button(tg, st, {"id": "q", "data": data}, tg.answer, research, fetch)
+    return tg, st, calls, say, press, fetch, prices
+
+
+def test_buttons_full_flow_and_payload_size():
+    tg, st, calls, say, press, *_ = _btn_chat()
+    say("قهوة مختصة محمصة")
+    assert press(tg.data("نعم ابحث")) and calls == ["قهوة مختصة محمصة"]
+    assert press(tg.data("نعم ابحث")) is False and len(calls) == 1  # ضغطة ثانية ما تصرف بحث
+    assert "انتهى" in tg.answers[-1][1]
+    press(tg.data("راقب 2"))
+    assert st["watches"][0]["url"] == "https://c.sa/3"  # الترتيب بالسعر
+    press(tg.data("قائمة المراقبة"))
+    assert st["mode"] == "unwatch_pick"
+    press(tg.data("سجل 1"))
+    assert "سجل السعر" in tg.sent[-1]
+    for _, rows in tg.log:
+        assert sum(len(r) for r in rows) <= 100
+        assert all(len(d.encode()) <= 64 for r in rows for _, d in r)
+
+
+def test_redo_button_spends_quota_once():
+    tg, st, calls, say, press, *_ = _btn_chat()
+    say("1"); say("قهوة")
+    old = tg.data("أعد البحث")
+    assert press(old) and len(calls) == 2
+    assert press(old) is False and len(calls) == 2  # نفس الزر ضغطة مكررة
+    assert "قديم" in tg.answers[-1][1]
+
+
+def test_stale_buttons_never_hit_another_item():
+    tg, st, calls, say, press, *_ = _btn_chat()
+    say("1"); say("قهوة")
+    say("راقب 1"); say("راقب 2"); say("المراقبة")
+    first = tg.data("الغ 1")
+    press(first)
+    assert [w["url"] for w in st["watches"]] == ["https://c.sa/3"]
+    press(first)  # نفس الزر مرة ثانية: ما يحذف المنتج اللي صار رقم 1
+    assert len(st["watches"]) == 1 and "مو تحت المراقبة" in tg.answers[-1][1]
+    w3 = tg.data("راقب 3")
+    st["last_report"] = [{"name": "ثاني", "url": "https://z", "price_sar": 1}]
+    press(w3)
+    assert len(st["watches"]) == 1 and "قديم" in tg.answers[-1][1]
+    assert press("junk") is False and press("") is False and press("m:3") is False
+
+
+def test_run_routes_callbacks_and_ignores_non_members():
+    def cb(uid, chat, data):
+        return {"update_id": uid, "callback_query": {"id": str(uid), "data": data, "from": {"id": int(chat)},
+                "message": {"chat": {"id": int(chat), "type": "private"}}}}
+    st = {"users": {}, "pending": [], "usage": {}}
+    tg = BtnTG([cb(1, "111", "m:7"), cb(2, "999", "m:1")])
+    agent.run(tg, research_fn=lambda t, **k: SAMPLE, state=st, fetch=lambda u: {})
+    assert tg.acked == [1, 2] and "999" not in st["users"] and st["pending"] == []
+    assert any("تنبيه العروض" in m for c, m in tg.sent_to if c == "111")
+    assert not [m for c, m in tg.sent_to if c == "999"] and "/start" in tg.answers[-1][1]
+
+
+def test_telegram_payload_has_keyboard_on_last_chunk_only(monkeypatch):
+    sent = []
+    t = agent.Telegram("x", "1")
+    monkeypatch.setattr(t, "call", lambda m, **p: sent.append((m, p)) or {})
+    monkeypatch.setattr(agent.time, "sleep", lambda s: None)
+    t.send("\n".join(["س" * 100] * 60), buttons=[[("زر", "m:1")]])
+    assert len(sent) == 2 and "reply_markup" not in sent[0][1]
+    assert sent[1][1]["reply_markup"] == {"inline_keyboard": [[{"text": "زر", "callback_data": "m:1"}]]}
+
+
+def _age(st, hours=25):
+    for w in st["watches"]:
+        w["last_checked"] = (agent._now() - timedelta(hours=hours)).isoformat()
+
+
+def test_target_price_only_alerts_at_target():
+    tg, st, calls, say, press, fetch, prices = _btn_chat()
+    say("1"); say("قهوة")
+    say("راقب ٣ تحت ١٠٠ ريال")
+    assert st["watches"][0]["target"] == 100
+    tg.sent.clear()
+    prices["https://b.sa/2"] = 110; _age(st); agent.check_watches(tg, st, fetch)
+    assert tg.sent == []  # نزل بس ما وصل الهدف
+    prices["https://b.sa/2"] = 99; _age(st); agent.check_watches(tg, st, fetch)
+    assert len(tg.sent) == 1 and "🎯 وصل سعرك المستهدف (100" in tg.sent[0] and "🏅" in tg.sent[0]
+    _age(st); agent.check_watches(tg, st, fetch)
+    assert len(tg.sent) == 1  # ما يتكرر
+
+
+def test_target_via_button_edit_and_remove():
+    tg, st, calls, say, press, *_ = _btn_chat()
+    say("1"); say("قهوة"); press(tg.data("راقب 2"))
+    press(tg.data("حدد سعر مستهدف"))
+    assert st["mode"] == "target_pick"
+    say("abc"); assert "target" not in st["watches"][0]
+    press("t:" + agent.watch_id(st["watches"][0])); say("5")  # رقم صغير ما ينفهم كخيار من القائمة
+    assert st["watches"][0]["target"] == 5 and st["mode"] == ""
+    say("هدف 1 500"); assert "أصلاً" in tg.sent[-1] and st["watches"][0]["target"] == 5
+    press("t:" + agent.watch_id(st["watches"][0])); say("بدون")
+    assert "target" not in st["watches"][0]
+    press("t:" + agent.watch_id(st["watches"][0])); say("مكنسة روبوت شاومي")  # غيّر رأيه وكتب طلب
+    assert st["mode"] == "confirm"
+    say("هدف 9 10"); assert "ما فيه رقم 9" in tg.sent[-1]
+
+
+def test_history_for_old_watch_without_history_and_cap():
+    st = {"last_report": [], "watches": [{"name": "X", "url": "https://x", "price_sar": 100.0, "available": True,
+          "added": "2026-12-01T00:00:00+03:00", "last_checked": "2026-12-28T00:00:00+03:00", "fails": 0}]}
+    assert "توه بادي" in agent.history_text(st, 1)
+    tg = BtnTG()
+    now = agent.datetime.fromisoformat("2026-12-30T00:00:00+03:00")
+    for i, p in enumerate([90, 120, 95]):
+        agent.check_watches(tg, st, lambda u: {"price": p, "currency": "SAR", "available": True}, now=now + timedelta(days=i))
+    h = agent.history_text(st, 1)
+    assert "أقل سعر: 90 ريال (2026-12-30)" in h and "أعلى سعر: 120 ريال" in h and "أغلى من أقل سعر بـ 5" in h
+    assert len(tg.sent) == 2 and "🏅" in tg.sent[0] and "🏅" not in tg.sent[1]  # 95 مو أقل سعر
+    w = st["watches"][0]
+    for i in range(300):
+        agent.record_price(w, 200 + i, now + timedelta(days=10 + i))
+    assert len(w["history"]) == agent.HISTORY_MAX and min(p for _, p in w["history"]) == 90
+    assert "ما فيه رقم 5" in agent.history_text(st, 5)
+
+
+@pytest.mark.parametrize("name,want", [
+    ("قهوة عربية ٢٥٠ جم", (0.25, "كيلو")), ("Coffee beans 1kg", (1, "كيلو")), ("ماء نوفا 40 × 330 مل", (13.2, "لتر")),
+    ("Water 330ml x 40", (13.2, "لتر")), ("Milk 1.5 L pack of 6", (9, "لتر")), ("كبسولات قهوة 50 كبسولة", (50, "حبة")),
+    ("حفاضات مقاس 4، 9-14 كجم، 72 حبة", (72, "حبة")), ("Pampers size 5 (11+ kg) 60 count", (60, "حبة")),
+    ("شوكولاتة 200 جم 16 قطعة", None), ("شامبو 400 مل وبلسم 200 مل", None), ("عربة أطفال تتحمل حتى 22 كجم", None),
+    ("Samsung Galaxy A56 5G 256GB", None), ("مناديل 200 منديل عدد 10", None), ("قهوة مختصة", None), ("", None),
+])
+def test_parse_pack(name, want):
+    got = agent.parse_pack(name)
+    assert got == want or (got and want and got[1] == want[1] and abs(got[0] - want[0]) < 1e-9)
+
+
+def test_unit_price_in_report_marks_best_size_only_for_relevant_categories():
+    rep = agent.format_report("قهوة", REPORT)
+    assert "سعر الكيلو: 200 ريال" in rep and "سعر الكيلو: 120 ريال  🥇" in rep and rep.count("🥇") == 1
+    washers = {"options": [{"name": "غسالة 8 كيلو", "price_sar": 900, "url": "u"},
+                           {"name": "غسالة 12 كيلو", "price_sar": 1200, "url": "v"}], "category": "appliances"}
+    assert "سعر الكيلو" not in agent.format_report("غسالة", washers)
+    same = {"options": [{"name": "أرز 5 كجم", "price_sar": 40, "url": "u"},
+                        {"name": "أرز 5 كجم ب", "price_sar": 45, "url": "v"}], "category": "grocery"}
+    assert "🥇" not in agent.format_report("أرز", same)
+
+
+def test_group_watch_alerts_on_cheapest_store_and_ignores_glitches():
+    tg, st, calls, say, press, fetch, prices = _btn_chat()
+    say("1"); say("قهوة"); press(tg.data("راقب الكل"))
+    assert len(st["watches"]) == 1 and st["watches"][0]["price_sar"] == 50
+    say("راقب الكل"); assert "من قبل" in tg.sent[-1] and len(st["watches"]) == 1
+    tg.sent.clear()
+    prices["https://a.sa/1"] = None; _age(st); agent.check_watches(tg, st, fetch)  # صفحة تعطلت يوم
+    prices["https://a.sa/1"] = 50; _age(st); agent.check_watches(tg, st, fetch)
+    assert tg.sent == [] and st["watches"][0]["price_sar"] == 50  # ما طلع «نزول» وهمي
+    prices["https://c.sa/3"] = 45; _age(st); agent.check_watches(tg, st, fetch)
+    assert len(tg.sent) == 1 and "c.sa" in tg.sent[0] and "من 50 إلى 45" in tg.sent[0]
+    assert "أرخص 3 متاجر" in agent.list_watches(st) and "• c.sa: 45" in agent.history_text(st, 1)
+    _age(st); agent.check_watches(tg, st, lambda u: {"price": 45, "currency": "SAR", "available": False})
+    assert "صار نافد" in tg.sent[-1]
+
+
+def test_group_watch_needs_two_readable_stores():
+    tg, st, calls, say, press, *_ = _btn_chat({"https://a.sa/1": 50})
+    say("راقب الكل"); assert "تقرير" in tg.sent[-1]
+    say("1"); say("قهوة"); say("راقب الكل")
+    assert st["watches"] == [] and "أكثر من متجر" in tg.sent[-1]
+
+
+def _channel(posts):
+    return "".join(f'<div class="tgme_widget_message_wrap"><div data-post="ch/{i}"><div class="tgme_widget_message_text js">'
+                   f'{t}<a href="https://shop.sa/{i}">x</a></div><time datetime="{d}"></time></div></div>' for i, d, t in posts)
+
+
+def test_keyword_deals_new_only_no_repeat_and_blocked_member(monkeypatch):
+    monkeypatch.setattr(agent, "CHANNELS", ["ch"])
+    st = {"users": {"111": {}, "222": {}, "333": {}}, "pending": [], "usage": {}}
+    now = agent._now()
+    for cid, q in (("111", "أيفون ١٧"), ("222", "ايفون 17")):
+        agent.add_keyword(st["users"][cid], q)
+    t = lambda m: (now + timedelta(minutes=m)).isoformat()
+    page = [(1, t(-60), "عرض قديم ايفون 17"), (2, t(5), "الايفون 17 بسعر 3000 ريال"), (3, t(6), "سماعة 170 ريال")]
+    fetched = []
+
+    class R:
+        status_code = 200
+        @property
+        def text(self): return _channel(page)
+
+    class T(BtnTG):
+        def send(self, text, chat_id=None, buttons=None):
+            if chat_id == "111":
+                raise RuntimeError("blocked")
+            super().send(text, chat_id, buttons)
+    tg = T()
+    get = lambda u: fetched.append(u) or R()
+    assert agent.check_deals(tg, st, get) == 1 and len(fetched) == 1  # طلب واحد لكل الأعضاء
+    assert tg.sent_to[0][0] == "222" and "الايفون 17" in tg.sent[0] and "https://shop.sa/2" in tg.sent[0]
+    assert agent.check_deals(tg, st, get) == 0  # ما يتكرر
+    page.append((4, t(20), "ايفون 17 برو"))
+    assert agent.check_deals(tg, st, get) == 1
+    assert agent.check_deals(tg, {"users": {"1": {}}, "pending": [], "usage": {}}, lambda u: 1 / 0) == 0  # بدون كلمات ما يتصل
+
+
+def test_keyword_commands_and_matching(monkeypatch):
+    monkeypatch.setattr(agent, "CHANNELS", ["ch"])
+    tg, st, calls, say, press, *_ = _btn_chat()
+    say("نبهني إذا نزل سعر ايفون 17"); say("نبهني على بلايستيشن")
+    assert [k["q"] for k in st["keywords"]] == ["ايفون 17", "بلايستيشن"]
+    press("m:7"); say("مكنسة دايسون")
+    assert len(st["keywords"]) == 3 and st["mode"] == ""
+    say("7"); k = tg.data("❌ ايفون 17"); press(k); press(k)
+    assert [x["q"] for x in st["keywords"]] == ["بلايستيشن", "مكنسة دايسون"]
+    say("الغ تنبيه 1"); assert len(st["keywords"]) == 1
+    for i in range(9):
+        say(f"نبهني منتج{i}")
+    assert len(st["keywords"]) == agent.MAX_KEYWORDS and calls == []
+    assert agent.keyword_matches("قهوه", "عرض القهوة المختصة") and not agent.keyword_matches("17", "170 ريال")
+    assert not agent.keyword_matches("شاي", "شايب")
+
+
+def test_forever_mode_survives_telegram_outage(monkeypatch):
+    monkeypatch.setenv("LOOP_MINUTES", "60")
+    monkeypatch.setattr(agent.time, "sleep", lambda s: None)
+    minutes = iter([0, 5, 10, 61, 62, 63, 64])
+    steps = [RuntimeError("Telegram getUpdates failed: Bad Gateway"), [upd(1, "111", "0")], []]
+
+    class TG(FakeTG):
+        def get_updates(self, offset=None, wait=0):
+            x = steps.pop(0)
+            if isinstance(x, Exception):
+                raise x
+            return x
+    tg, base = TG([]), agent._now()
+    agent.run(tg, research_fn=lambda t, **k: SAMPLE, state={"users": {}, "pending": [], "usage": {}},
+              fetch=lambda u: {}, clock=lambda: base + timedelta(minutes=next(minutes)))
+    assert tg.acked == [1]
+
+    class Down(FakeTG):
+        def get_updates(self, offset=None, wait=0):
+            raise RuntimeError("down")
+    with pytest.raises(RuntimeError):  # عطل دائم: نطلع عشان يبان في التشغيلات
+        agent.run(Down([]), state={"users": {}, "pending": [], "usage": {}}, clock=lambda: base)
+

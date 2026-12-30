@@ -19,7 +19,7 @@ import requests
 # احتياط لو ما قدرنا نجيب قائمة النماذج من Google
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite",
                  "gemini-3-flash", "gemini-2.5-flash"]
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 MAX_OPTIONS = int(os.environ.get("MAX_OPTIONS", "7"))
 PARALLEL_CHUNKS = int(os.environ.get("PARALLEL_CHUNKS", "3"))  # دفعات تنرسل للنموذج بنفس الوقت
 CHUNK = int(os.environ.get("CHUNK", "8"))  # عدد النتائج في كل طلب لـ Gemini
@@ -35,7 +35,12 @@ HELP_TEXT = (
     "فلتر جامبو 3 مراحل 20 انش مدخل 1 انش، تحت 500\n\n"
     "أو أرسل رابط منتج أو صورته، وأدور لك عليه بأرخص سعر.\n"
     "يرجع لك 7 خيارات قابلة للشراء الفوري.\n\n"
-    "بعد كل تقرير تطلع لك قائمة أرقام: مراقبة السعر، إعادة البحث، تعديل الطلب، تعديل المواقع.\n"
+    "بعد كل تقرير تطلع لك أزرار: مراقبة السعر، إعادة البحث، تعديل الطلب، تعديل المواقع.\n\n"
+    "وتقدر تكتب:\n"
+    "راقب 2 تحت 400 = أنبهك إذا وصل الخيار 2 لسعر 400 أو أقل\n"
+    "راقب الكل = أراقب المنتج في كل متاجر التقرير وأنبهك بأرخصها\n"
+    "سجل 1 = سجل سعر المنتج رقم 1 في قائمة المراقبة\n"
+    "نبهني ايفون 17 = يوصلك أي عرض جديد عليه\n\n"
     "أرسل 0 في أي وقت للقائمة.\n\n"
     f"الإصدار {VERSION}"
 )
@@ -137,7 +142,7 @@ class Telegram:
         return data["result"]
 
     def get_updates(self, offset=None, wait: int = 0):
-        params = {"timeout": wait, "allowed_updates": ["message"]}
+        params = {"timeout": wait, "allowed_updates": ["message", "callback_query"]}
         if offset is not None:
             params["offset"] = offset
         return self.call("getUpdates", **params)
@@ -152,15 +157,28 @@ class Telegram:
         r.raise_for_status()
         return r.content
 
-    def send(self, text: str, chat_id=None):
-        for chunk in split_message(text):
+    def send(self, text: str, chat_id=None, buttons=None):
+        chunks = split_message(text)
+        for i, chunk in enumerate(chunks):
+            extra = {}
+            if buttons and i == len(chunks) - 1:  # الأزرار تحت آخر جزء من الرسالة
+                extra["reply_markup"] = {"inline_keyboard": [
+                    [{"text": label, "callback_data": data} for label, data in row] for row in buttons]}
             self.call(
                 "sendMessage",
                 chat_id=str(chat_id or self.chat_id),
                 text=chunk,
                 disable_web_page_preview=True,
+                **extra,
             )
             time.sleep(1.1)  # تيليجرام يسمح برسالة بالثانية للمحادثة
+
+    def answer(self, callback_id: str, text: str = ""):
+        """يوقف مؤشر التحميل على الزر، ويطلع تنبيه صغير إذا فيه نص."""
+        try:
+            self.call("answerCallbackQuery", callback_query_id=callback_id, **({"text": text[:190]} if text else {}))
+        except Exception as exc:  # الضغطة القديمة (أكثر من دقايق) يرفضها تيليجرام، وما تأثر على الطلب
+            print(f"answerCallbackQuery failed: {type(exc).__name__}", file=sys.stderr)
 
 
 def split_message(text: str, limit: int = TG_LIMIT):
@@ -937,7 +955,7 @@ def research(request_text: str, sources=None, llm=gemini, search=tavily, extract
     if before != len(verified):
         print(f"used_dropped={before - len(verified)}", flush=True)
     verified = final_review(request_text, verified, llm)  # الطبقة 3: مراجعة القائمة كاملة قبل العرض
-    result = {"options": verified, "note": note}
+    result = {"options": verified, "note": note, "category": terms.get("category")}
     try:  # أكواد وعروض بطاقات المنصات اللي طلعت عندنا (اختياري: لو فشل نكمل بدونه)
         info = {}
         result["offers"] = find_offers([o.get("platform") for o in verified], llm, search, request=request_text, info=info)
@@ -1294,6 +1312,75 @@ def _known(v) -> bool:
     return bool(v) and str(v).strip() not in ("غير مذكور", "-", "null", "None")
 
 
+# سعر الوحدة (كيلو / لتر / حبة): عشان تقارن الأحجام المختلفة ببعض
+UNIT_PRICE_CATEGORIES = {"grocery", "beauty_health", "baby", "other"}  # الأجهزة لا: «غسالة 8 كيلو» سعة مو وزن
+_N = r"(\d+(?:\.\d+)?)"
+_PACK_UNITS = [  # (البعد، المعامل، النمط)
+    ("كيلو", 1.0, r"(?:كجم|كغم|كغ|كيلو\s?جرام|كيلو\s?غرام|كيلو|kgs?|kilos?)"),
+    ("كيلو", 0.001, r"(?:جرام|غرام|جم|غم|grams?|gms?|gr|g)"),
+    ("لتر", 1.0, r"(?:لتر|ليتر|liters?|litres?|ltr|l)"),
+    ("لتر", 0.001, r"(?:ملليلتر|مليلتر|ملي|مل|ml)"),
+    ("حبة", 1.0, r"(?:حبات|حبة|حبه|قطعة|قطع|كبسولات|كبسولة|حفاضة|حفاض|منديل|pcs|pieces?|capsules?|count|ct|wipes|diapers)"),
+]
+_TIMES = r"[x×*✕]"
+_PACK_RES = [(dim, k, re.compile(
+    rf"(?:(?<![\d.])(?P<pre>\d{{1,3}})\s*{_TIMES}\s*)?(?<![\d.\w]){_N}\s*{unit}(?![A-Za-z\u0621-\u064a])"
+    rf"(?:\s*{_TIMES}\s*(?P<post>\d{{1,3}})(?![\d.]))?", re.I)) for dim, k, unit in _PACK_UNITS]
+# «لين 22 كجم» و «9-14 كجم» و «11+ كجم» = وزن الطفل أو قدرة التحمل، مو وزن المنتج
+_NOT_PACK_RE = re.compile(r"(?:up to|upto|max|حتى|لين|لحد|يتحمل|إلى|الى)\s*\d+(?:\.\d+)?\s*\S+|\d+(?:\.\d+)?\s*(?:-|–|~|to)\s*\d+(?:\.\d+)?\s*\S+"
+                          r"|\d+\s*\+\s*\S+", re.I)
+_PACK_OF_RE = re.compile(r"(?:pack of|عبوة من|طقم من|كرتون من|عدد)\s*(\d{1,3})(?![\d.])", re.I)
+
+
+def parse_pack(name: str):
+    """حجم العبوة من اسم المنتج: (الكمية، البعد) أو None إذا ما هو واضح. ما نخمّن: أي غموض = None."""
+    text = (name or "").translate(AR_DIGITS).replace("٫", ".")
+    text = _NOT_PACK_RE.sub(" ", text)
+    found = {}
+    for dim, k, rx in _PACK_RES:
+        for m in rx.finditer(text):
+            size = float(m.group(2)) * k
+            mult = int(m.group("pre") or 1) * int(m.group("post") or 1)
+            if size <= 0 or mult <= 0 or (dim == "كيلو" and k < 1 and float(m.group(2)) < 10):
+                continue  # «5G» شبكة مو 5 جرام
+            found.setdefault(dim, set()).add((size, mult))
+    measured = [d for d in ("كيلو", "لتر") if d in found]
+    if len(measured) > 1:
+        return None
+    if measured:
+        if len(found[measured[0]]) != 1:
+            return None  # أكثر من حجم في نفس الاسم
+        size, mult = next(iter(found[measured[0]]))
+        counts = {int(x) for x in _PACK_OF_RE.findall(text)} if mult == 1 else set()
+        if len(counts) > 1 or ("حبة" in found and mult == 1 and not counts):
+            return None  # «1 لتر 12 حبة»: ما نعرف الوزن للحبة أو للكل
+        return size * mult * (counts.pop() if counts else 1), measured[0]
+    if len(found.get("حبة", ())) == 1:
+        size, mult = next(iter(found["حبة"]))
+        if any(int(x) != size for x in _PACK_OF_RE.findall(text)):
+            return None  # «200 منديل عدد 10»: ما نعرف العدد للعلبة أو للكل
+        return (size * mult, "حبة") if size * mult > 1 else None
+    return None
+
+
+def unit_prices(options: list, category) -> dict:
+    """{فهرس الخيار: (سعر الوحدة، البعد، هل هو الأوفر)} للتصنيفات اللي تنفع فيها المقارنة بالحجم."""
+    if category not in UNIT_PRICE_CATEGORIES:
+        return {}
+    packs = {}
+    for i, o in enumerate(options):
+        pack = parse_pack(o.get("name", ""))
+        if pack:
+            packs[i] = (o["price_sar"] / pack[0], pack[1], pack[0])
+    out = {i: (p, dim, False) for i, (p, dim, _) in packs.items()}
+    for dim in {d for _, d, _ in packs.values()}:
+        same = {i: v for i, v in packs.items() if v[1] == dim}
+        if len(same) > 1 and len({round(v[2], 4) for v in same.values()}) > 1:  # أحجام مختلفة فعلاً
+            best = min(same, key=lambda i: same[i][0])
+            out[best] = (same[best][0], dim, True)
+    return out
+
+
 def format_report(request_text: str, result: dict) -> str:
     options = display_options(result)
     lines = [f"🔎 {request_text[:150]}"]
@@ -1314,6 +1401,7 @@ def format_report(request_text: str, result: dict) -> str:
     # شارة «الأرخص» لأرخص منتج جديد (المستعمل ما ياخذها إلا إذا المستخدم طلب مستعمل أو كلهم مستعمل)
     wants_used = looks_used(request_text)
     best_i = next((k for k, x in enumerate(options, 1) if wants_used or x.get("condition") != "مستعمل"), 0)
+    units = unit_prices(options, result.get("category"))
     for i, o in enumerate(options, 1):
         num = NUM_EMOJI[i - 1] if i <= len(NUM_EMOJI) else f"{i})"
         lines.append(f"{num} {o.get('name', 'بدون اسم')}")
@@ -1325,6 +1413,9 @@ def format_report(request_text: str, result: dict) -> str:
         note = f" ({pn})" if pn else ""
         lines.append(f"💰 السعر: {o['price_sar']:g} ريال{note}{tag}")
         lines.append(f"    {mark}")
+        if i - 1 in units:
+            unit, dim, best = units[i - 1]
+            lines.append(f"⚖️ سعر ال{dim}: {round(unit, 2):g} ريال" + ("  🥇 الأوفر بالحجم" if best else ""))
         parts = [o.get("platform"), o.get("seller"), o.get("location"), o.get("condition")]
         shop = " · ".join(x for i, x in enumerate(parts) if _known(x) and x not in parts[:i])
         if shop:
@@ -1385,6 +1476,12 @@ WATCH_EVERY = timedelta(hours=int(os.environ.get("WATCH_EVERY_HOURS", "24")))
 MAX_WATCHES = 30
 
 WATCH_RE = re.compile(r"^(?:راقب|تابع)\s*(\d+)$")
+TARGET_WATCH_RE = re.compile(
+    r"^(?:راقب|تابع)\s*(\d+)\s*(?:تحت|اقل من|أقل من|بسعر|لين|على|إذا وصل|اذا وصل)\s*(\d[\d,]*(?:\.\d+)?)\s*(?:ريال|ر\.?س)?$")
+WATCH_ALL_RE = re.compile(r"^(?:راقب|تابع)\s*(?:الكل|كلها|كل المتاجر|كل الخيارات)$")
+TARGET_RE = re.compile(r"^(?:هدف|الهدف)\s*(\d+)(?:\s+(\d[\d,]*(?:\.\d+)?))?\s*(?:ريال|ر\.?س)?$")
+HISTORY_RE = re.compile(r"^(?:سجل|السجل)\s*(\d+)$")
+HISTORY_MAX = 120  # عدد القراءات المحفوظة لكل منتج
 UNWATCH_RE = re.compile(r"^(?:الغ|ألغ|الغاء|إلغاء|احذف|وقف)\s*(?:مراقبة)?\s*(\d+)$")
 LIST_WORDS = {"المراقبة", "مراقبة", "قائمتي", "قائمة المراقبة", "/watch"}
 
@@ -1475,14 +1572,49 @@ def _sar(sd: dict):
     return round(sd["price"] * rate, 2) if rate and sd.get("price") else None
 
 
-def add_watch(tg, state, n: int, fetch=None) -> str:
+def short_id(text: str) -> str:
+    import hashlib
+    return hashlib.sha1(text.encode()).hexdigest()[:8]
+
+
+def watch_id(w: dict) -> str:
+    """معرّف ثابت للمراقبة، عشان زر رسالة قديمة ما يلغي منتج ثاني إذا تغيّر الترتيب."""
+    return w.get("id") or short_id(w["url"])
+
+
+def store_name(url: str) -> str:
+    return re.sub(r"^https?://(?:www\.)?([^/]+).*$", r"\1", url or "")
+
+
+def record_price(w: dict, price: float, now=None):
+    """يضيف قراءة للسجل: قراءة وحدة باليوم إذا السعر ما تغيّر."""
+    day = (now or _now()).strftime("%Y-%m-%d")
+    hist = w.setdefault("history", [])
+    if hist and hist[-1][0] == day and hist[-1][1] == price:
+        return
+    hist.append([day, price])
+    if len(hist) > HISTORY_MAX:
+        low = min(range(len(hist)), key=lambda i: hist[i][1])  # أقل سعر ما ينحذف أبداً
+        del hist[0 if low != 0 else 1]
+
+
+def seed_history(w: dict):
+    """المراقبات القديمة ما لها سجل: نبدأ من آخر سعر نعرفه."""
+    if not w.get("history"):
+        w["history"] = [[(w.get("last_checked") or w.get("added") or _now().isoformat())[:10], w["price_sar"]]]
+
+
+def add_watch(tg, state, n: int, fetch=None, target=None) -> str:
     fetch = fetch or fetch_structured
     report = state["last_report"]
     if not 1 <= n <= len(report):
         return f"ما فيه خيار رقم {n} في آخر تقرير." if report else "ما فيه تقرير سابق. أرسل طلب بحث أول."
     item = report[n - 1]
-    if any(w["url"] == item["url"] for w in state["watches"]):
-        return f"الخيار {n} تحت المراقبة من قبل."
+    for i, w in enumerate(state["watches"], 1):
+        if w["url"] == item["url"] and not w.get("stores"):
+            if target is not None:
+                return set_target(state, i, target)
+            return f"الخيار {n} تحت المراقبة من قبل."
     if len(state["watches"]) >= MAX_WATCHES:
         return f"وصلت الحد ({MAX_WATCHES} منتج). ألغِ مراقبة وحدة أول."
     sd = fetch(item["url"])
@@ -1490,12 +1622,114 @@ def add_watch(tg, state, n: int, fetch=None) -> str:
     if price is None:
         return (f"ما أقدر أراقب الخيار {n}، لأن صفحته ما تعطي سعر قابل للقراءة الآلية.\n"
                 f"{item['url']}")
-    state["watches"].append({
+    w = {
         "name": item["name"], "url": item["url"], "price_sar": price,
         "available": sd.get("available"), "added": _now().isoformat(),
         "last_checked": _now().isoformat(), "fails": 0,
-    })
-    return f"✅ صار تحت المراقبة: {item['name']}\nالسعر الحالي {price:g} ريال. بنبهك إذا نزل السعر أو رجع متوفر."
+    }
+    record_price(w, price)
+    state["watches"].append(w)
+    text = f"✅ صار تحت المراقبة: {item['name']}\nالسعر الحالي {price:g} ريال."
+    if target is not None:
+        return text + "\n" + set_target(state, len(state["watches"]), target)
+    return text + " بنبهك إذا نزل السعر أو رجع متوفر."
+
+
+def _read_stores(stores: list, fetch) -> None:
+    """يقرأ أسعار متاجر المراقبة الجماعية بالتوازي ويحدّثها في مكانها."""
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for st, sd in zip(stores, pool.map(lambda x: fetch(x["url"]), stores)):
+            price = _sar(sd)
+            if price is None:
+                st["fails"] = st.get("fails", 0) + 1  # نبقي آخر سعر معروف، عشان خطأ مؤقت ما يطلع «نزول» وهمي
+                continue
+            st.update({"price_sar": price, "available": sd.get("available"), "fails": 0})
+
+
+def _best_store(stores: list):
+    live = [x for x in stores if x.get("price_sar") and x.get("available") is not False and x.get("fails", 0) < 3]
+    return min(live, key=lambda x: x["price_sar"]) if live else None
+
+
+def add_group_watch(state, fetch=None) -> str:
+    """يراقب نفس المنتج في كل متاجر آخر تقرير، وينبه بأرخص واحد. تنحسب مراقبة وحدة."""
+    fetch = fetch or fetch_structured
+    report = [r for r in state["last_report"] if r.get("url")]
+    if len(report) < 2:
+        return "أحتاج تقرير فيه خيارين أو أكثر عشان أراقب كل المتاجر. أرسل طلب بحث أول."
+    gid = short_id("|".join(sorted(r["url"] for r in report)))
+    if any(watch_id(w) == gid for w in state["watches"]):
+        return "كل متاجر هذا التقرير تحت المراقبة من قبل."
+    if len(state["watches"]) >= MAX_WATCHES:
+        return f"وصلت الحد ({MAX_WATCHES} منتج). ألغِ مراقبة وحدة أول."
+    stores = [{"name": r["name"], "url": r["url"]} for r in report]
+    _read_stores(stores, fetch)
+    stores = [x for x in stores if x.get("price_sar")]
+    best = _best_store(stores)
+    if len(stores) < 2 or not best:
+        return ("ما أقدر أراقب المنتج في أكثر من متجر، لأن صفحات أغلب المتاجر ما تعطي سعر قابل للقراءة الآلية.\n"
+                "جرّب تراقب خيار واحد، مثل: راقب 1")
+    w = {"id": gid, "name": (state.get("last_request") or best["name"])[:80], "url": best["url"],
+         "price_sar": best["price_sar"], "available": True, "stores": stores,
+         "added": _now().isoformat(), "last_checked": _now().isoformat(), "fails": 0}
+    record_price(w, best["price_sar"])
+    state["watches"].append(w)
+    return (f"✅ أراقب «{w['name']}» في {len(stores)} من {len(report)} خيارات.\n"
+            f"أرخص سعر الحين {best['price_sar']:g} ريال من {store_name(best['url'])}. بنبهك إذا نزل أرخص سعر في أي واحد منها.")
+
+
+def set_target(state, n: int, target: float) -> str:
+    if not 1 <= n <= len(state["watches"]):
+        return f"ما فيه رقم {n} في قائمة المراقبة."
+    w = state["watches"][n - 1]
+    if not target:
+        w.pop("target", None)
+        return f"شلت السعر المستهدف من: {w['name']}\nبنبهك عند أي نزول."
+    if w["price_sar"] <= target and w.get("available") is not False:
+        return f"سعره الحين {w['price_sar']:g} ريال، يعني أصلاً ما يتعدى {target:g}. اختر سعر أقل منه."
+    w["target"] = target
+    return f"🎯 تم: ما أنبهك على سعر {w['name']} إلا إذا وصل {target:g} ريال أو أقل (سعره الحين {w['price_sar']:g})."
+
+
+SPARK = "▁▂▃▄▅▆▇█"
+
+
+def sparkline(values: list) -> str:
+    lo, hi = min(values), max(values)
+    if hi == lo:
+        return SPARK[3] * len(values)
+    return "".join(SPARK[round((v - lo) / (hi - lo) * (len(SPARK) - 1))] for v in values)
+
+
+def history_text(state, n: int) -> str:
+    if not 1 <= n <= len(state["watches"]):
+        return f"ما فيه رقم {n} في قائمة المراقبة."
+    w = state["watches"][n - 1]
+    seed_history(w)
+    hist = w["history"]
+    prices = [p for _, p in hist]
+    low = min(hist, key=lambda h: h[1])
+    high = max(hist, key=lambda h: h[1])
+    lines = [f"📈 سجل السعر: {w['name']}", f"الحين: {w['price_sar']:g} ريال"]
+    if len(hist) < 2:
+        lines.append("السجل توه بادي، وأضيف له قراءة كل يوم.")
+    else:
+        lines += [sparkline(prices[-30:]),
+                  f"⬇️ أقل سعر: {low[1]:g} ريال ({low[0]})",
+                  f"⬆️ أعلى سعر: {high[1]:g} ريال ({high[0]})",
+                  f"➗ المتوسط: {sum(prices) / len(prices):.0f} ريال",
+                  f"من {hist[0][0]}، {len(hist)} قراءات"]
+        if w["price_sar"] <= low[1]:
+            lines.append("🏅 سعره الحين هو الأقل من بدأت المراقبة.")
+        else:
+            lines.append(f"أغلى من أقل سعر بـ {w['price_sar'] - low[1]:g} ريال.")
+    if w.get("target"):
+        lines.append(f"🎯 السعر المستهدف: {w['target']:g} ريال")
+    for x in sorted(w.get("stores", []), key=lambda x: x["price_sar"]):
+        state_ = " (نافد)" if x.get("available") is False else ""
+        lines.append(f"• {store_name(x['url'])}: {x['price_sar']:g} ريال{state_}")
+    return "\n".join(lines)
 
 
 def list_watches(state) -> str:
@@ -1503,8 +1737,10 @@ def list_watches(state) -> str:
         return "ما عندك منتجات تحت المراقبة."
     lines = ["📌 تحت المراقبة:"]
     for i, w in enumerate(state["watches"], 1):
-        lines.append(f"{i}) {w['name']} - {w['price_sar']:g} ريال\n{w['url']}")
-    lines.append("\nلإلغاء وحدة: الغ ورقمها، مثل: الغ 1")
+        where = f" (أرخص {len(w['stores'])} متاجر)" if w.get("stores") else ""
+        goal = f" | 🎯 {w['target']:g}" if w.get("target") else ""
+        lines.append(f"{i}) {w['name']} - {w['price_sar']:g} ريال{where}{goal}\n{w['url']}")
+    lines.append("\nلإلغاء وحدة: الغ ورقمها، مثل: الغ 1\nسجل السعر: سجل 1\nسعر مستهدف: هدف 1 400")
     return "\n".join(lines)
 
 
@@ -1516,7 +1752,8 @@ def remove_watch(state, n: int) -> str:
 
 
 def check_watches(tg, state, fetch=None, now=None) -> int:
-    """يفحص المنتجات اللي صار لها 24 ساعة من آخر فحص، وينبه عند نزول السعر أو رجوع التوفر."""
+    """يفحص المنتجات اللي صار لها 24 ساعة من آخر فحص، وينبه عند نزول السعر أو رجوع التوفر.
+    إذا فيه سعر مستهدف، تنبيه السعر ما يطلع إلا إذا وصله."""
     fetch = fetch or fetch_structured
     now = now or _now()
     checked = 0
@@ -1525,8 +1762,18 @@ def check_watches(tg, state, fetch=None, now=None) -> int:
         if now - last < WATCH_EVERY:
             continue
         checked += 1
+        seed_history(w)
         w["last_checked"] = now.isoformat()
-        sd = fetch(w["url"])
+        if w.get("stores"):
+            _read_stores(w["stores"], fetch)
+            best = _best_store(w["stores"])
+            sd = {"price": best["price_sar"], "currency": "SAR", "available": True} if best else {}
+            if best:
+                w["url"] = best["url"]
+            elif all(x.get("available") is False for x in w["stores"]):
+                sd = {"price": w["price_sar"], "currency": "SAR", "available": False}  # نفد من كل المتاجر
+        else:
+            sd = fetch(w["url"])
         price = _sar(sd)
         if price is None:
             w["fails"] = w.get("fails", 0) + 1
@@ -1534,19 +1781,126 @@ def check_watches(tg, state, fetch=None, now=None) -> int:
                 tg.send(f"⚠️ ما قدرت أقرأ سعر هذا المنتج 3 أيام ورا بعض، يمكن الرابط تغيّر:\n{w['name']}\n{w['url']}")
             continue
         w["fails"] = 0
-        old = w["price_sar"]
-        if sd.get("available") is True and w.get("available") is False:
-            tg.send(f"🟢 رجع متوفر: {w['name']}\n{price:g} ريال\n{w['url']}")
-        elif sd.get("available") is False and w.get("available") is not False:
-            tg.send(f"🔴 صار نافد: {w['name']}\n{w['url']}")
-        if price < old - 0.01 and sd.get("available") is not False:
-            pct = (old - price) / old * 100
-            tg.send(f"📉 نزل السعر: {w['name']}\nمن {old:g} إلى {price:g} ريال (-{pct:.0f}%)\n{w['url']}")
+        old, was = w["price_sar"], w.get("available")
+        lowest = min(p for _, p in w["history"])
+        # نحدّث الحالة قبل الإرسال، عشان لو فشلت رسالة ما يتكرر التنبيه
         w["price_sar"] = price
         if sd.get("available") is not None:
             w["available"] = sd["available"]
+        record_price(w, price, now)
+        if sd.get("available") is True and was is False:
+            tg.send(f"🟢 رجع متوفر: {w['name']}\n{price:g} ريال\n{w['url']}")
+        elif sd.get("available") is False and was is not False:
+            tg.send(f"🔴 صار نافد: {w['name']}\n{w['url']}")
+        target = w.get("target")
+        if price < old - 0.01 and sd.get("available") is not False and (not target or price <= target):
+            pct = (old - price) / old * 100
+            head = f"🎯 وصل سعرك المستهدف ({target:g} ريال)" if target else "📉 نزل السعر"
+            text = f"{head}: {w['name']}\nمن {old:g} إلى {price:g} ريال (-{pct:.0f}%)"
+            if w.get("stores"):
+                text += f"\n🏪 أرخص متجر الحين: {store_name(w['url'])}"
+            if price < lowest - 0.01:
+                text += f"\n🏅 أقل سعر من بدأت المراقبة ({w['history'][0][0]})"
+            tg.send(f"{text}\n{w['url']}")
     print(f"watches={len(state['watches'])} checked={checked}")
     return checked
+
+
+# ---------------------------------------------------------------- تنبيه العروض بالكلمة
+
+MAX_KEYWORDS = 5
+KEYWORD_RE = re.compile(r"^نبهني\s+(?:(?:إذا|اذا|لو)\s+(?:نزل|صار|جا|جاء|طلع)\s+)?(?:(?:عرض|عروض|سعر)\s+)?(?:(?:على|عن)\s+)?(.+)$")
+KEYWORD_OFF_RE = re.compile(r"^(?:الغ|ألغ|الغاء|إلغاء|احذف|وقف)\s*تنبيه\s*(\d+)$")
+KEYWORD_LIST_WORDS = {"تنبيهاتي", "التنبيهات", "تنبيهات", "تنبيه عروض", "تنبيه العروض"}
+
+
+def _fold(text: str) -> str:
+    """يوحّد الحروف العربية (أ/ا، ة/ه، ى/ي) والأرقام عشان المطابقة ما تتأثر بالإملاء."""
+    t = re.sub(r"[\u064b-\u0652\u0640]", "", (text or "").translate(AR_DIGITS).lower())
+    return t.translate(str.maketrans("أإآةى", "اااهي"))
+
+
+def keyword_matches(query: str, text: str) -> bool:
+    """كل كلمات التنبيه موجودة في المنشور ككلمات (مع ال/و/ب/ل قبلها)، فـ «17» ما تطابق «170»."""
+    words, hay = re.findall(r"\w+", _fold(query)), _fold(text)
+    return bool(words) and all(re.search(rf"(?<!\w)(?:[وفبلك]?ال|لل|[وبل])?{re.escape(w)}(?!\w)", hay) for w in words)
+
+
+def keywords_text(state) -> str:
+    kws = state.get("keywords") or []
+    lines = ["🔔 تنبيه العروض: أتابع قناة العروض وأرسل لك أي عرض جديد فيه كلمتك."]
+    lines += [f"{i}) {k['q']}" for i, k in enumerate(kws, 1)]
+    if kws:
+        lines.append("\nلإلغاء واحد: الغ تنبيه 1")
+    if len(kws) < MAX_KEYWORDS:
+        lines.append("\nاكتب المنتج اللي تبي أنبهك عليه، مثل: ايفون 17")
+    return "\n".join(lines)
+
+
+def add_keyword(state, query: str) -> str:
+    query = re.sub(r"\s+", " ", query).strip(" .،,؟?!")
+    kws = state.setdefault("keywords", [])
+    if not CHANNELS:
+        return "تنبيه العروض موقف حالياً."
+    if not re.search(r"\w{2,}", query) or len(query) > 40:
+        return "اكتب اسم منتج قصير، من كلمة لين أربع كلمات، مثل: نبهني ايفون 17"
+    if any(_fold(k["q"]) == _fold(query) for k in kws):
+        return f"«{query}» موجود في تنبيهاتك من قبل."
+    if len(kws) >= MAX_KEYWORDS:
+        return f"وصلت الحد ({MAX_KEYWORDS} تنبيهات). ألغِ واحد أول، مثل: الغ تنبيه 1"
+    kws.append({"q": query, "added": _now().isoformat()})
+    return f"🔔 تم. إذا نزل عرض جديد فيه «{query}» أرسله لك."
+
+
+def remove_keyword(state, n: int) -> str:
+    kws = state.get("keywords") or []
+    if not 1 <= n <= len(kws):
+        return f"ما فيه تنبيه رقم {n}."
+    return f"وقّفت تنبيه: {kws.pop(n - 1)['q']}"
+
+
+def check_deals(tg, state, get=None) -> int:
+    """يقرأ آخر منشورات قناة العروض مرة وحدة لكل الأعضاء، ويرسل الجديد المطابق لكلماتهم. ما يصرف من حصة البحث."""
+    users = {cid: u for cid, u in state["users"].items() if u.get("keywords")}
+    if not users:
+        return 0
+    get = get or (lambda url: requests.get(url, headers=BROWSER_HEADERS, timeout=20))
+    sent, seen = 0, state.setdefault("deals_seen", {})
+    for channel in CHANNELS:
+        try:
+            r = get(f"https://t.me/s/{channel}")
+            posts = parse_channel_page(r.text, channel) if r.status_code == 200 else []
+        except Exception as exc:
+            print(f"deals {channel} failed: {type(exc).__name__}", file=sys.stderr)
+            continue
+        dated = []
+        for p in posts:
+            try:
+                dated.append((datetime.fromisoformat(p["date"]), p))
+            except ValueError:
+                continue
+        if not dated:
+            continue
+        since = datetime.fromisoformat(seen[channel]) if seen.get(channel) else None
+        seen[channel] = max([d for d, _ in dated] + ([since] if since else [])).isoformat()
+        for cid, u in users.items():
+            hits = []
+            for d, p in sorted(dated, key=lambda x: x[0]):
+                if since and d <= since:
+                    continue
+                kw = next((k["q"] for k in u["keywords"] if d > datetime.fromisoformat(k["added"])
+                           and keyword_matches(k["q"], p["text"])), None)
+                if kw:
+                    hits.append((kw, p))
+            for kw, p in hits[-3:]:  # ما نغرق المستخدم لو نزلت عروض كثيرة مرة وحدة
+                body = p["text"][:500] + (f"\n🔗 {p['link']}" if p["link"] else "")
+                try:
+                    tg.send(f"🔔 عرض جديد يطابق «{kw}»\n\n{body}\n📝 {p['post']}\n\nلإيقاف التنبيه: تنبيهاتي", chat_id=cid)
+                    sent += 1
+                except Exception as exc:  # عضو حظر البوت مثلاً: نكمل للباقين
+                    print(f"deal alert failed: {type(exc).__name__}", file=sys.stderr)
+        print(f"deals {channel}: posts={len(dated)} users={len(users)} sent={sent}", flush=True)
+    return sent
 
 
 # ---------------------------------------------------------------- المحادثة
@@ -1566,7 +1920,8 @@ MENU = (
     "3 أعد البحث\n"
     "4 عدّل الطلب\n"
     "5 عدّل المواقع\n"
-    "6 قائمة المراقبة\n\n"
+    "6 قائمة المراقبة\n"
+    "7 تنبيه العروض\n\n"
     "وتقدر ترسل رابط منتج أو صورته مباشرة."
 )
 
@@ -1579,6 +1934,83 @@ DESCRIBE_PROMPT = """{what}
 
 def norm(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").translate(AR_DIGITS)).strip()
+
+
+# ---------------------------------------------------------------- الأزرار
+
+def menu_buttons(state) -> list:
+    """أزرار القائمة. بيانات الزر قصيرة (حد تيليجرام 64 بايت)، والأرقام المكتوبة تشتغل مثل قبل."""
+    rows = [[("🔎 بحث جديد", "m:1")]]
+    if state.get("last_request"):
+        rows.append([("🔄 أعد البحث", f"r:{state.get('report_id', '')}"), ("✏️ عدّل الطلب", "m:4")])
+    rows.append([("📌 قائمة المراقبة", "m:6"), ("🔔 تنبيه العروض", "m:7")])
+    rows.append([("🏪 عدّل المواقع", "m:5")])
+    return rows
+
+
+def _report_key(state) -> str:
+    return short_id("|".join(sorted(r.get("url", "") for r in state.get("last_report", []))))
+
+
+def report_buttons(state) -> list:
+    picks = [(f"👁 راقب {i}", f"w:{short_id(r['url'])}") for i, r in enumerate(state["last_report"], 1) if r.get("url")]
+    rows = [picks[k:k + 3] for k in range(0, len(picks), 3)]
+    if len(picks) > 1:
+        rows.append([("👁 راقب الكل بأرخص سعر", f"wa:{_report_key(state)}")])
+    return rows + menu_buttons(state)
+
+
+def watch_buttons(state) -> list:
+    return [[(f"📈 سجل {i}", f"h:{watch_id(w)}"), (f"🎯 هدف {i}", f"t:{watch_id(w)}"), (f"❌ الغ {i}", f"u:{watch_id(w)}")]
+            for i, w in enumerate(state["watches"], 1)]
+
+
+def keyword_buttons(state) -> list:
+    return [[(f"❌ {k['q']}", f"k:{short_id(k['q'])}")] for k in state.get("keywords") or []]
+
+
+def send_menu(tg, state, prefix: str = ""):
+    tg.send(prefix + MENU, buttons=menu_buttons(state))
+
+
+def resolve_button(state, data: str):
+    """يحوّل ضغطة الزر لأمر نصي: (الأمر أو None، تنبيه صغير). زر من رسالة قديمة ما ينفذ على منتج ثاني."""
+    kind, _, key = (data or "").partition(":")
+
+    def index(ids):
+        return next((i for i, x in enumerate(ids, 1) if x == key), None)
+
+    if kind == "m" and key in ("0", "1", "2", "4", "5", "6", "7"):
+        return key, ""
+    if kind == "y":
+        if state.get("mode") == "confirm" and key == short_id(state.get("confirm_text", "")):
+            return "1", ""
+        return None, "هذا الزر انتهى. اكتب طلبك من جديد."
+    if kind == "r":  # إعادة البحث تصرف من الحصة: كل زر يشتغل مرة وحدة، فالضغطة المكررة ما تصرف مرتين
+        return ("3", "") if key and key == state.get("report_id") else (None, "هذا زر تقرير قديم. أرسل 3 إذا تبي تعيد آخر بحث.")
+    if kind == "w":
+        n = index([short_id(r.get("url", "")) for r in state.get("last_report", [])])
+        return (f"راقب {n}", "") if n else (None, "هذا زر تقرير قديم.")
+    if kind == "wa":
+        return ("راقب الكل", "") if key == _report_key(state) else (None, "هذا زر تقرير قديم.")
+    if kind in ("h", "t", "u"):
+        n = index([watch_id(w) for w in state.get("watches", [])])
+        return (f"{ {'h': 'سجل', 't': 'هدف', 'u': 'الغ'}[kind]} {n}", "") if n else (None, "هذا المنتج مو تحت المراقبة.")
+    if kind == "k":
+        n = index([short_id(k["q"]) for k in state.get("keywords") or []])
+        return (f"الغ تنبيه {n}", "") if n else (None, "هذا التنبيه موقف من قبل.")
+    return None, ""
+
+
+def handle_button(tg, state, cq: dict, answer, research_fn, fetch=None, llm=None) -> bool:
+    """يرد على الضغطة فوراً (عشان الزر ما يعلّق) ثم ينفذها كأنها رسالة مكتوبة."""
+    text, toast = resolve_button(state, cq.get("data", ""))
+    answer(cq.get("id"), toast)
+    if text is None:
+        return False
+    if state.get("mode") != "confirm" or not cq["data"].startswith("y:"):
+        state["mode"] = ""  # الزر أمر صريح، ما ينفهم كرد على سؤال سابق
+    return handle_message(tg, state, {"text": text}, research_fn, fetch, llm or gemini)
 
 
 def sources_text(state) -> str:
@@ -1661,6 +2093,7 @@ def handle_request(tg: Telegram, text: str, research_fn=research, sources=None) 
 
 def do_search(tg, state, request: str, research_fn) -> None:
     state["last_request"] = request
+    state["report_id"] = short_id(f"{request}{time.time()}")
     err = tg.quota_error() if hasattr(tg, "quota_error") else None
     if err:
         tg.send(err)
@@ -1672,22 +2105,65 @@ def do_search(tg, state, request: str, research_fn) -> None:
         {"name": o.get("name", ""), "url": o.get("url", ""), "price_sar": o.get("price_sar")}
         for o in options
     ]
-    tg.send(MENU)
+    tg.send(MENU, buttons=report_buttons(state))
 
 
 def handle_command(tg, state, text: str, fetch=None) -> bool:
     """أوامر المراقبة النصية (راقب 2 / الغ 1 / المراقبة)."""
     t = norm(text)
+    before = len(state["watches"])
+
+    def reply(message):  # بعد إضافة مراقبة جديدة نعرض أزرارها
+        added = state["watches"][-1] if len(state["watches"]) > before else None
+        tg.send(message, buttons=[[("🎯 حدد سعر مستهدف", f"t:{watch_id(added)}"), ("📌 قائمة المراقبة", "m:6")]] if added else None)
+
     m = WATCH_RE.match(t)
     if m:
-        tg.send(add_watch(tg, state, int(m.group(1)), fetch))
+        reply(add_watch(tg, state, int(m.group(1)), fetch))
+        return True
+    m = TARGET_WATCH_RE.match(t)
+    if m:
+        reply(add_watch(tg, state, int(m.group(1)), fetch, target=float(m.group(2).replace(",", ""))))
+        return True
+    if WATCH_ALL_RE.match(t):
+        reply(add_group_watch(state, fetch))
+        return True
+    m = TARGET_RE.match(t)
+    if m:
+        n = int(m.group(1))
+        if m.group(2) is not None:
+            tg.send(set_target(state, n, float(m.group(2).replace(",", ""))))
+        elif 1 <= n <= len(state["watches"]):
+            w = state["watches"][n - 1]
+            tg.send(f"{w['name']}\nسعره الحين {w['price_sar']:g} ريال. اكتب السعر اللي تبي أنبهك إذا وصله، مثل: {max(1, round(w['price_sar'] * 0.9)):g}"
+                    + ("\nوإذا تبي تشيل السعر المستهدف اكتب: بدون" if w.get("target") else ""))
+            state["mode"], state["target_id"] = "target_pick", watch_id(w)
+            return "mode"
+        else:
+            tg.send(f"ما فيه رقم {n} في قائمة المراقبة.")
+        return True
+    m = HISTORY_RE.match(t)
+    if m:
+        tg.send(history_text(state, int(m.group(1))))
+        return True
+    m = KEYWORD_OFF_RE.match(t)
+    if m:
+        tg.send(remove_keyword(state, int(m.group(1))))
+        return True
+    if t in KEYWORD_LIST_WORDS:
+        tg.send(keywords_text(state), buttons=keyword_buttons(state))
+        state["mode"] = "keyword_add"
+        return "mode"
+    m = KEYWORD_RE.match(t)
+    if m:
+        tg.send(add_keyword(state, m.group(1)))
         return True
     m = UNWATCH_RE.match(t)
     if m:
         tg.send(remove_watch(state, int(m.group(1))))
         return True
     if t in LIST_WORDS:
-        tg.send(list_watches(state))
+        tg.send(list_watches(state), buttons=watch_buttons(state))
         return True
     return False
 
@@ -1713,11 +2189,16 @@ def handle_message(tg, state, msg: dict, research_fn=research, fetch=None, llm=g
 
     if text in ("0", "القائمة", "قائمة", "/start", "/help"):
         state["mode"] = ""
-        tg.send(HELP_TEXT if text in ("/start", "/help") else MENU)
+        if text in ("/start", "/help"):
+            tg.send(HELP_TEXT, buttons=menu_buttons(state))
+        else:
+            send_menu(tg, state)
         return False
 
-    if handle_command(tg, state, text, fetch):
-        state["mode"] = ""
+    done = handle_command(tg, state, text, fetch)
+    if done:
+        if done != "mode":  # بعض الأوامر تنتظر رد (السعر المستهدف، كلمة التنبيه)
+            state["mode"] = ""
         return False
 
     # أوضاع تنتظر رد
@@ -1728,6 +2209,21 @@ def handle_message(tg, state, msg: dict, research_fn=research, fetch=None, llm=g
     if mode == "unwatch_pick" and len(numbers) == 1:
         state["mode"] = ""
         tg.send(remove_watch(state, numbers[0]) + "\n\n0 للقائمة")
+        return False
+    if mode == "target_pick" and text:
+        state["mode"], wid = "", state.pop("target_id", "")
+        n = next((i for i, w in enumerate(state["watches"], 1) if watch_id(w) == wid), 0)
+        m = re.fullmatch(r"(\d[\d,]*(?:\.\d+)?)\s*(?:ريال|ر\.?س)?", text)
+        if n and (m or text == "بدون"):
+            tg.send(set_target(state, n, float(m.group(1).replace(",", "")) if m else 0))
+            return False
+        if n and len(text.split()) == 1:
+            tg.send("ما فهمت السعر. اكتبه رقم، مثل: هدف " + f"{n} 400")
+            return False
+        mode = ""  # كتب شي ثاني (طلب جديد): نكمل عليه عادي
+    if mode == "keyword_add" and text and not numbers and not URL_RE.search(text):
+        state["mode"] = ""
+        tg.send(add_keyword(state, text))
         return False
     if mode == "sources" and numbers:
         tg.send(toggle_sources(state, numbers))
@@ -1742,9 +2238,10 @@ def handle_message(tg, state, msg: dict, research_fn=research, fetch=None, llm=g
         return True
 
     # القائمة الرئيسية
-    if len(numbers) == 1 and 1 <= numbers[0] <= 6:
+    if len(numbers) == 1 and 1 <= numbers[0] <= 7:
         # الترقيم الجديد (الإصدار 2): 1 بحث جديد، 2 مراقبة السعر، 3 أعد البحث، 4 عدّل الطلب، 5 المواقع، 6 قائمة المراقبة
-        choice = {1: "new", 2: "watch", 3: "redo", 4: "edit", 5: "sources", 6: "watches"}[numbers[0]]
+        choice = {1: "new", 2: "watch", 3: "redo", 4: "edit", 5: "sources", 6: "watches",
+                  7: "deals"}[numbers[0]]
         report, last = state.get("last_report", []), state.get("last_request")
         if choice == "watch":
             if not report:
@@ -1768,8 +2265,12 @@ def handle_message(tg, state, msg: dict, research_fn=research, fetch=None, llm=g
             state["mode"] = "sources"
             tg.send(sources_text(state))
         elif choice == "watches":
-            tg.send(list_watches(state) + ("\n\nأو أرسل رقم المنتج لإلغاء مراقبته." if state["watches"] else ""))
+            tg.send(list_watches(state) + ("\n\nأو أرسل رقم المنتج لإلغاء مراقبته." if state["watches"] else ""),
+                    buttons=watch_buttons(state))
             state["mode"] = "unwatch_pick" if state["watches"] else ""
+        elif choice == "deals":
+            state["mode"] = "keyword_add"
+            tg.send(keywords_text(state), buttons=keyword_buttons(state))
         elif choice == "new":
             state["mode"] = "new"
             tg.send("اكتب وش تبي تدور، أو أرسل رابط أو صورة منتج.")
@@ -1778,7 +2279,7 @@ def handle_message(tg, state, msg: dict, research_fn=research, fetch=None, llm=g
     if not text:
         return False
     if numbers:  # رقم ما له معنى في الوضع الحالي
-        tg.send("ما فهمت الرقم.\n\n" + MENU)
+        send_menu(tg, state, "ما فهمت الرقم.\n\n")
         return False
     mode, state["mode"] = state.get("mode", ""), ""
 
@@ -1802,9 +2303,10 @@ def handle_message(tg, state, msg: dict, research_fn=research, fetch=None, llm=g
         return True
     if len(text.split()) >= 3 or (len(text.split()) == 2 and not GREETING_RE.match(text)):  # يشبه طلب شراء: نأكد قبل ما نصرف من حصة البحث
         state["mode"], state["confirm_text"] = "confirm", text
-        tg.send(f"أبحث لك عن:\n{text}\n\n1 نعم ابحث\n0 لا، القائمة")
+        tg.send(f"أبحث لك عن:\n{text}\n\n1 نعم ابحث\n0 لا، القائمة",
+                buttons=[[("✅ نعم ابحث", f"y:{short_id(text)}"), ("القائمة", "m:0")]])
         return False
-    tg.send("هلا 👋\n\n" + MENU)
+    send_menu(tg, state, "هلا 👋\n\n")
     return False
 
 
@@ -1824,8 +2326,8 @@ class ChatTG:
     def __init__(self, tg, state, chat_id, is_admin):
         self.tg, self.state, self.chat_id, self.is_admin = tg, state, str(chat_id), is_admin
 
-    def send(self, text):
-        self.tg.send(text, chat_id=self.chat_id)
+    def send(self, text, buttons=None):
+        self.tg.send(text, chat_id=self.chat_id, **({"buttons": buttons} if buttons else {}))
 
     def download(self, file_id):
         return self.tg.download(file_id)
@@ -1952,6 +2454,10 @@ def run_watch_checks(tg, state, fetch=None):
             check_watches(ChatTG(tg, state, cid, cid == tg.chat_id), user_state(state, cid), fetch)
         except Exception as exc:
             print(f"watch check failed: {type(exc).__name__}", file=sys.stderr)
+    try:
+        check_deals(tg, state)
+    except Exception as exc:
+        print(f"deals check failed: {type(exc).__name__}", file=sys.stderr)
     save_state(state)
 
 
@@ -2020,12 +2526,24 @@ def run(tg: Telegram, research_fn=research, state=None, fetch=None, llm=gemini, 
     if not forever and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" \
             and os.environ.get("KEEP_OPEN", "1") == "1":
         last_activity = start  # التشغيل اليدوي يفتح جلسة استماع حتى لو ما فيه رسائل
+    net_fails = 0
     while True:
-        updates = tg.get_updates(wait=0 if first else 50)
+        try:
+            updates = tg.get_updates(wait=0 if first else 50)
+            net_fails = 0
+        except (requests.RequestException, RuntimeError, ValueError) as exc:
+            # عطل مؤقت من تيليجرام (مثل Bad Gateway) كان يطيّح التشغيلة كلها: نصبر ونعيد، والرسائل محفوظة عنده
+            net_fails += 1
+            if not forever or net_fails > 10:
+                raise
+            print(f"getUpdates failed ({net_fails}): {type(exc).__name__}", file=sys.stderr, flush=True)
+            time.sleep(min(5 * net_fails, 30))
+            updates = []
         first = False
         for update in updates:
             uid = update["update_id"]
-            msg = update.get("message") or {}
+            cq = update.get("callback_query") or {}
+            msg = update.get("message") or cq.get("message") or {}
             chat = msg.get("chat") or {}
             chat_id = str(chat.get("id", ""))
             is_admin = chat_id == tg.chat_id
@@ -2036,10 +2554,15 @@ def run(tg: Telegram, research_fn=research, state=None, fetch=None, llm=gemini, 
                 elif is_admin or chat_id in state["users"]:
                     last_activity = clock()
                     user = user_state(state, chat_id)
-                    if is_admin and handle_admin(ctg, state, msg.get("text") or ""):
+                    if cq:
+                        if handle_button(ctg, user, cq, tg.answer, research_fn, fetch, llm):
+                            handled += 1
+                    elif is_admin and handle_admin(ctg, state, msg.get("text") or ""):
                         pass
                     elif handle_message(ctg, user, msg, research_fn, fetch, llm):
                         handled += 1
+                elif cq:
+                    tg.answer(cq.get("id"), "أرسل /start أول.")  # زر قديم من شخص مو عضو
                 elif handle_stranger(tg, state, msg):
                     last_activity = clock()  # عضو جديد (وصول مفتوح): نبدأ جلسة استماع له
             except Exception as exc:  # نكمل باقي الرسائل حتى لو وحدة فشلت
